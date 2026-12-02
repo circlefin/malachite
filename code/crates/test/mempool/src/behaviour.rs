@@ -1,3 +1,6 @@
+// The `NetworkBehaviour` derive emits unreachable code (libp2p/rust-libp2p#6600).
+#![allow(unreachable_code)]
+
 use std::time::Duration;
 
 use libp2p::swarm::NetworkBehaviour;
