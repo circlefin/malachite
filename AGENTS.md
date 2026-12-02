@@ -75,6 +75,44 @@ Malachite's consensus logic is **pure and stateless** — it performs no I/O. In
 - Commit messages: conventional commits, e.g., `feat: Discovery peers request rate limiter`
 - Rust edition 2021, MSRV 1.88
 - Workspace lints: `clippy::disallowed_types = "deny"` — check `code/clippy.toml` for the disallowed types list
+- Test placement: keep self-contained tests of data structures, helpers, or private implementation details in an inline `#[cfg(test)]` module. Put tests that exercise a crate's public API across components in `tests/`. Apply this rule to every new test and correct mismatched placement in any implementation area a PR touches. See [testing notes](docs/testing/README.md#test-placement) for examples.
+
+## Upgrade Compatibility
+
+For every change you implement, check two things:
+
+- **Node upgrade**: can an operator upgrade a single node from the previous version to the new version, without manual steps?
+- **Partial rollout**: can the network run with only some nodes on the new version?
+
+These checks are independent. A change can be safe for one and not for the other.
+
+### Node upgrade
+
+A change is usually **not** safe for a node upgrade if it changes one of these:
+
+- Persisted formats, for example the WAL or the store, if the new version cannot read data that the old version wrote
+- Configuration, for example new required fields, or renamed or removed fields
+- CLI commands, flags, or the layout of the node home directory
+- Anything that needs a migration or another manual step during the upgrade
+
+Also check if the node can roll back to the old version after it runs the new version. For example, a node cannot roll back if the new version writes data that the old version cannot read.
+
+### Partial rollout
+
+Operators upgrade nodes one at a time, so old and new versions must often run together on the same network. A change is usually **not** safe for a partial rollout if it changes one of these:
+
+- Wire formats or protobuf messages for consensus, sync, discovery, or gossip
+- Signed payloads, signature schemes, or vote and proposal encoding
+- Consensus rules, for example validity checks, quorum thresholds, proposer selection, or timeouts that other nodes depend on
+- Network protocol identifiers or version negotiation
+
+### If a change is not safe
+
+1. Tell the user as soon as you find this during development. Do not wait until the work is done.
+2. Explain what breaks and what the upgrade needs. For a node upgrade, this can be a migration, a config change, or a statement that rollback is not possible. For a partial rollout, this can be a coordinated upgrade of all nodes or an upgrade at a fixed height.
+3. In the PR description, fill in the "Node upgrade" and "Partial rollout" sections of the PR template with the same information.
+
+If you are not sure, treat the change as not safe and flag it.
 
 ## CI Checks and PR Workflow
 
@@ -84,13 +122,14 @@ All checks run automatically on PRs. Checks under `rust.yml` and `quint.yml` are
 
 | Workflow | Jobs | Triggers on |
 |----------|------|-------------|
-| **Rust** (`rust.yml`) | Unit tests, Integration tests (discovery, test app), Clippy, Formatting, no_std compatibility, MSRV, Standalone feature checks | `code/` changes |
+| **Rust** (`rust.yml`) | Unit tests, Integration tests (discovery, test app), Clippy, Formatting, no_std compatibility, MSRV, Standalone feature checks | `code/` or `rust.yml` changes |
 | **Quint** (`quint.yml`) | Typecheck, Test | `specs/` changes |
 | **Semver** (`semver.yml`) | Detect semver violations (posts PR comment if breaking) | `code/` changes |
 | **Coverage** (`coverage.yml`) | Code coverage report (posted as PR comment) | `code/` or `specs/` changes |
 | **Spelling** (`typos.yml`) | Typo check via `typos` | Always |
 | **PR** (`pr.yml`) | PR title lint (conventional commits) | Always |
 | **AI PR** (`ai-pr.yml`) | Automated Claude Code review on open/sync; PR notes on `ai-pr-notes` label | Always |
+| **Release notes** (`towncrier.yml`) | Render the release notes and breaking changes with `towncrier build --draft` | `.release-notes/`, `.breaking-changes/`, `RELEASE_NOTES.md`, `BREAKING_CHANGES.md`, `towncrier.toml`, or `towncrier-breaking.toml` changes |
 
 ### Before opening a PR
 
@@ -109,6 +148,47 @@ cargo mbt                    # Model-based tests (requires Quint)
 ```
 
 PR titles must follow conventional commits (e.g., `feat: Add feature`). The `pr.yml` check enforces this.
+
+### Release notes
+
+Release notes are [Towncrier](https://towncrier.readthedocs.io/) fragments in `.release-notes/`. At release time, Towncrier builds `RELEASE_NOTES.md` from these fragments and removes them. [`.release-notes/README.md`](.release-notes/README.md) has the full rules.
+
+- Do not edit `RELEASE_NOTES.md` directly. Do not edit or remove fragments that other PRs added.
+- If a PR changes the behavior, public API, configuration, metrics, or wire format of a published crate, add a fragment in the same PR. Changes to CI or documentation only, and refactors that do not change behavior, do not need a fragment.
+- Name the fragment `<ticket>.<component>.md`. Take the Jira ticket from the PR title, for example `PROJ-1234`.
+- If the PR has no ticket (`NoStory`), use `+` and a short unique slug instead of the ticket, for example `+stable-validator-set.network.md`.
+- Use a component from `towncrier.toml`. This is usually the crate that changed. If no component applies, use `other`.
+- If a change is visible to users of more than one component, add one fragment for each component.
+- Write one paragraph for users of Malachite. Tell what behavior changed and what users must do. Do not start with `- ` and do not add the ticket link. Towncrier adds both.
+- If the change breaks the public API, also add a breaking change fragment. See [Breaking changes](#breaking-changes).
+
+Run these from the repo root (not `code/`):
+
+```bash
+python3 -m pip install towncrier==25.8.0                       # Same version as CI
+towncrier create -c "<release note text>" PROJ-1234.engine.md
+towncrier build --draft --version 0.0.0                        # Preview; changes no files
+```
+
+Use `towncrier create` instead of writing the file by hand. It rejects unknown components. If the file name is already in use, it adds a suffix (`PROJ-1234.engine.1.md`). Before you push, make sure that the draft shows the note under the correct component.
+
+### Breaking changes
+
+Breaking changes are Towncrier fragments in `.breaking-changes/`, with their own configuration in `towncrier-breaking.toml`. Towncrier builds `BREAKING_CHANGES.md` from them. [`.breaking-changes/README.md`](.breaking-changes/README.md) has the full rules.
+
+- Do not edit `BREAKING_CHANGES.md` directly. Do not edit or remove fragments that other PRs added.
+- If a PR breaks the public API or the configuration format of a crate, add a fragment in the same PR. The `semver.yml` check reports most API breaks. Configuration and behavior breaks need your judgment.
+- Name the fragment `<ticket>.<crate>.md`. Use the crate name without the `malachitebft-` prefix, for example `PROJ-1234.core-types.md`. If the change does not belong to one crate, use `other`.
+- If a change breaks more than one crate, add one fragment for each crate.
+- Write one paragraph for developers who use the crate. Tell what changed in the API and what they must change in their code. Do not start with `- ` and do not add the ticket link.
+- A breaking change usually also needs a release note.
+
+Pass `--config towncrier-breaking.toml` to every Towncrier command for breaking changes:
+
+```bash
+towncrier create --config towncrier-breaking.toml -c "<breaking change text>" PROJ-1234.core-types.md
+towncrier build --config towncrier-breaking.toml --draft --version 0.0.0
+```
 
 ## Architecture Decision Records
 

@@ -5,7 +5,7 @@
 //! only available when all required actors have been configured.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use eyre::Result;
 use tokio::sync::mpsc::{self, Sender};
@@ -14,7 +14,7 @@ use malachitebft_app::types::codec::HasEncodedLen;
 use malachitebft_engine::network::{NetworkIdentity, NetworkRef};
 use malachitebft_engine::sync::SyncRef;
 use malachitebft_engine::util::events::TxEvent;
-use malachitebft_engine::util::output_port::{OutputPort, OutputPortSubscriberTrait};
+use malachitebft_engine::util::value_admission::ValueAdmissionPublisher;
 use malachitebft_engine::wal::WalRef;
 use malachitebft_signing::{Signer, Verifier};
 
@@ -755,7 +755,7 @@ where
 
         // 1. Node actor — spawned first so its NodeRef can be threaded into the
         //    WAL worker thread and Consensus actor. Children link to it once spawned.
-        let (node, node_join_handle) = spawn_node_actor(metrics.clone()).await?;
+        let (node, node_join_handle, safety_hang) = spawn_node_actor(metrics.clone()).await?;
 
         // Spawn the children in an async block so a failed `?` can be caught and
         // the Node (plus children linked so far) stopped, rather than leaked.
@@ -792,7 +792,11 @@ where
             connector.link(node.get_cell());
 
             let tx_event = TxEvent::new();
-            let sync_port = Arc::new(OutputPort::new());
+            let value_admission = ValueAdmissionPublisher::new();
+            let value_admission_reader = value_admission.reader();
+            // Late-bound handle to the Sync actor, filled in once Sync is spawned
+            // below (Consensus is spawned first so Sync can hold a ConsensusRef).
+            let sync_ref_cell = Arc::new(OnceLock::new());
 
             // 5. Consensus actor (spawned before sync so sync can reference it)
             let consensus = spawn_consensus_actor(
@@ -804,9 +808,10 @@ where
                 network.clone(),
                 connector.clone(),
                 wal.clone(),
-                sync_port.clone(),
+                sync_ref_cell.clone(),
                 metrics,
                 tx_event.clone(),
+                value_admission,
                 node.clone(),
             )
             .await?;
@@ -832,9 +837,10 @@ where
                 sync.link(node.get_cell());
             }
 
-            // Subscribe sync actor to the sync port
+            // Wire the SyncRef into consensus now that Sync exists. When value
+            // sync is disabled the cell stays empty and notifications are no-ops.
             if let Some(sync) = &sync {
-                sync.subscribe_to_port(&sync_port);
+                let _ = sync_ref_cell.set(sync.clone());
             }
 
             // Drop the owned Ctx now that all children have been spawned.
@@ -847,6 +853,13 @@ where
             let (tx_net_request, rx_net_request) = mpsc::channel(request_ctx.channel_size);
             crate::run::spawn_network_request_task(rx_net_request, network);
 
+            // Sync request task — only when a sync actor exists.
+            let sync_requests = sync.as_ref().map(|sync| {
+                let (tx_sync_request, rx_sync_request) = mpsc::channel(request_ctx.channel_size);
+                crate::run::spawn_sync_request_task(rx_sync_request, sync.clone());
+                tx_sync_request
+            });
+
             // Build channels and handle
             let channels = Channels {
                 consensus: rx_consensus,
@@ -854,9 +867,11 @@ where
                 events: tx_event,
                 requests: tx_request,
                 net_requests: tx_net_request,
+                sync_requests,
+                value_admission: value_admission_reader,
             };
 
-            let handle = EngineHandle::new(node, node_join_handle);
+            let handle = EngineHandle::new(node, node_join_handle, safety_hang);
 
             Ok((channels, handle))
         }

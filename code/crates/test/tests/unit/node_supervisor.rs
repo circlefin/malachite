@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ractor::{Actor, ActorRef};
 use tempfile::TempDir;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use arc_malachitebft_test::codec::proto::ProtobufCodec;
 use arc_malachitebft_test::{Address, Height, Signature, TestContext, Value, Vote};
@@ -47,11 +47,12 @@ fn metrics_in_isolated_registry() -> Metrics {
     Metrics::register(&registry)
 }
 
-async fn spawn_node() -> (NodeRef, Metrics) {
+async fn spawn_node() -> (NodeRef, Metrics, watch::Receiver<Option<String>>) {
     let metrics = metrics_in_isolated_registry();
     let node = Node::new(metrics.clone(), tracing::Span::current());
+    let safety_hang = node.safety_hang_receiver();
     let (node_ref, _) = node.spawn().await.expect("spawn Node");
-    (node_ref, metrics)
+    (node_ref, metrics, safety_hang)
 }
 
 async fn spawn_wal(node: NodeRef, path: std::path::PathBuf) -> WalRef<TestContext> {
@@ -86,7 +87,7 @@ async fn wait_gauge(metrics: &Metrics, target: i64, timeout: Duration) -> bool {
 /// stopped, Node itself still alive.
 #[tokio::test]
 async fn wal_worker_thread_panic_triggers_node_safety_hang() {
-    let (node, metrics) = spawn_node().await;
+    let (node, metrics, safety_hang) = spawn_node().await;
 
     let tmp = TempDir::new().expect("tempdir");
     let wal_path = tmp.path().join("wal");
@@ -120,6 +121,10 @@ async fn wal_worker_thread_panic_triggers_node_safety_hang() {
     assert!(
         wait_gauge(&metrics, 1, Duration::from_secs(5)).await,
         "node_safety_failure should flip to 1 after WAL worker panic"
+    );
+    assert!(
+        safety_hang.borrow().is_some(),
+        "safety-hang reason should be published after WAL worker panic"
     );
 
     // The Node itself must remain alive. Give the supervisor a moment to process
@@ -180,7 +185,7 @@ async fn non_wal_child_failure_stops_node_without_touching_safety_gauge() {
         }
     }
 
-    let (node, metrics) = spawn_node().await;
+    let (node, metrics, safety_hang) = spawn_node().await;
     let (child_ref, _) = Actor::spawn(None, FailingChild, ())
         .await
         .expect("spawn child");
@@ -199,4 +204,5 @@ async fn non_wal_child_failure_stops_node_without_touching_safety_gauge() {
         0,
         "liveness path must not flip node_safety_failure"
     );
+    assert_eq!(*safety_hang.borrow(), None);
 }

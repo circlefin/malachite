@@ -91,9 +91,14 @@ where
     /// Send a message on the output port
     ///
     /// * `msg`: The message to send
+    #[allow(clippy::collapsible_if)]
     pub fn send(&self, msg: TMsg) {
         if self.tx.receiver_count() > 0 {
-            let _ = self.tx.send(Some(msg));
+            if self.tx.send(Some(msg)).is_err() {
+                tracing::warn!(
+                    "Output port send failed, dropping message: all subscribers unsubscribed"
+                );
+            }
         }
     }
 }

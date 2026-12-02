@@ -46,10 +46,10 @@ fn handle_effect(
         VerifyCommitCertificate(_, _, _, r) => r.resume_with(Ok(())),
         SignVote(vote, r) => {
             cap.signed_votes.push(vote.clone());
-            r.resume_with(SignedVote::new(vote, Signature::test()))
+            r.resume_with(Some(SignedVote::new(vote, Signature::test())))
         }
         SignProposal(proposal, r) => {
-            r.resume_with(SignedProposal::new(proposal, Signature::test()))
+            r.resume_with(Some(SignedProposal::new(proposal, Signature::test())))
         }
         ExtendVote(_, _, _, _, r) => r.resume_with(None),
         VerifyVoteExtension(_, _, _, _, _, _, r) => r.resume_with(Ok(())),
@@ -91,7 +91,6 @@ fn start_height(validators: &[Validator]) -> Input<TestContext> {
     Input::StartHeight(
         Height::new(1),
         ValidatorSet::new(validators.to_vec()),
-        false,
         None,
         Default::default(),
     )

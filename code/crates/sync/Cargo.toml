@@ -20,7 +20,6 @@ malachitebft-core-types = { workspace = true }
 malachitebft-metrics = { workspace = true }
 malachitebft-peer = { workspace = true }
 eyre = {workspace = true}
-async-trait = { workspace = true }
 borsh = { workspace = true, optional = true }
 bytes = { workspace = true, features = ["serde"] }
 dashmap = { workspace = true }
@@ -29,6 +28,7 @@ displaydoc = { workspace = true }
 genawaiter = { workspace = true }
 governor = { workspace = true }
 libp2p = { workspace = true, features = ["request-response", "cbor"] }
+prometheus-client = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

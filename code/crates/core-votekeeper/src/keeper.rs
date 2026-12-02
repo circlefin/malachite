@@ -7,8 +7,8 @@ use tracing::warn;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use malachitebft_core_types::{
-    Context, DoubleVote, NilOrVal, Round, SignedVote, Validator, ValidatorSet, ValueId, Vote,
-    VoteType,
+    Context, DoubleVote, ExtendedCommitCertificate, NilOrVal, PolkaCertificate, Round, SignedVote,
+    Validator, ValidatorSet, ValueId, Vote, VoteType,
 };
 
 use crate::evidence::EvidenceMap;
@@ -58,6 +58,13 @@ where
 
     /// The emitted outputs for this round.
     emitted_outputs: BTreeSet<Output<ValueId<Ctx>>>,
+
+    /// The polka certificate for this round, if any.
+    /// A polka certificate is built when a quorum of prevotes for a value is observed.
+    ///
+    /// There is at most one polka certificate per round: a conflicting one would require
+    /// `f+1` equivocating votes, while it is assumed at most `f` Byzantine validators.
+    polka_certificate: Option<PolkaCertificate<Ctx>>,
 }
 
 /// Errors can that be yielded when recording a vote.
@@ -95,21 +102,44 @@ where
     }
 
     /// Add a vote to the round, checking for conflicts.
+    ///
+    /// A vote from the same validator and type as one already stored is not
+    /// replaced, and a [`RecordVoteError::ConflictingVote`] is returned when it
+    /// is for a conflicting value — unless `replace_on_conflict` is set, in
+    /// which case the incoming vote supersedes the stored one and the tallied
+    /// weight is transferred to its value. The conflict is returned in both
+    /// cases so the caller can record the equivocation.
     pub fn add(
         &mut self,
         vote: SignedVote<Ctx>,
         weight: Weight,
+        replace_on_conflict: bool,
     ) -> Result<(), RecordVoteError<Ctx>> {
         let existing_idx = self.received_votes.iter().position(|v| {
             v.vote_type() == vote.vote_type() && v.validator_address() == vote.validator_address()
         });
 
         if let Some(idx) = existing_idx {
-            let existing = &self.received_votes[idx];
-            if existing.value() != vote.value() {
-                // This is an equivocating vote
+            if self.received_votes[idx].value() != vote.value() {
+                // This is an equivocating vote.
+                let existing = self.received_votes[idx].clone();
+
+                if replace_on_conflict {
+                    // A certified vote supersedes the stored one: transfer the
+                    // tallied weight to its value and store it in place.
+                    let old_value = existing.value().clone();
+                    self.votes
+                        .replace_vote(vote.vote_type(), &old_value, vote.value(), weight);
+                    let conflicting = vote.clone();
+                    self.received_votes[idx] = vote;
+                    return Err(RecordVoteError::ConflictingVote {
+                        existing,
+                        conflicting,
+                    });
+                }
+
                 return Err(RecordVoteError::ConflictingVote {
-                    existing: existing.clone(),
+                    existing,
                     conflicting: vote,
                 });
             }
@@ -118,7 +148,7 @@ where
             // vote came from a precommit round certificate whose votes do not
             // carry extensions, while individual votes are received after and
             // include extensions.
-            if existing.extension().is_none() && vote.extension().is_some() {
+            if self.received_votes[idx].extension().is_none() && vote.extension().is_some() {
                 self.received_votes[idx] = vote;
             }
             return Ok(());
@@ -179,6 +209,11 @@ where
     pub fn emitted_outputs(&self) -> &BTreeSet<Output<ValueId<Ctx>>> {
         &self.emitted_outputs
     }
+
+    /// Return the polka certificate observed for this round, if any.
+    pub fn polka_certificate(&self) -> Option<&PolkaCertificate<Ctx>> {
+        self.polka_certificate.as_ref()
+    }
 }
 
 /// Keeps track of votes and emits messages when thresholds are reached.
@@ -196,6 +231,14 @@ where
     /// The votes and emitted outputs for each round.
     per_round: BTreeMap<Round, PerRound<Ctx>>,
 
+    /// Commit certificates received from outside the vote keeper (e.g. via the
+    /// sync protocol), keyed by round.
+    ///
+    /// Synced commit certificates record an already-decided value and are not
+    /// rebuilt from tallied votes, so they live in this map until the vote
+    /// keeper is recreated in `move_to_height`.
+    commit_certificates: BTreeMap<Round, ExtendedCommitCertificate<Ctx>>,
+
     /// Evidence of equivocation.
     evidence: EvidenceMap<Ctx>,
 }
@@ -211,6 +254,7 @@ where
             validator_set,
             threshold_params,
             per_round: BTreeMap::new(),
+            commit_certificates: BTreeMap::new(),
             evidence: EvidenceMap::new(),
         }
     }
@@ -289,11 +333,36 @@ where
         existing.value() != vote.value() && self.evidence.is_full(vote.validator_address())
     }
 
-    /// Apply a vote with a given weight, potentially triggering an output.
+    /// Apply a vote, potentially triggering an output.
+    ///
+    /// If a vote from the same type from the same address is already stored, it is not replaced.
+    /// If an identical vote for a conflicting value is stored, an equivocation evidence is recorded.
     pub fn apply_vote(
         &mut self,
         vote: SignedVote<Ctx>,
         round: Round,
+    ) -> Option<Output<ValueId<Ctx>>> {
+        self.apply_vote_inner(vote, round, false)
+    }
+
+    /// Apply a certified vote, potentially triggering an output.
+    ///
+    /// A certified vote supersedes a conflicting recorded vote (of the same type,
+    /// from the same address, but for a different value) because its value was
+    /// attested by a quorum of validators. An equivocation evidence is recorded.
+    pub fn apply_vote_from_certificate(
+        &mut self,
+        vote: SignedVote<Ctx>,
+        round: Round,
+    ) -> Option<Output<ValueId<Ctx>>> {
+        self.apply_vote_inner(vote, round, true)
+    }
+
+    fn apply_vote_inner(
+        &mut self,
+        vote: SignedVote<Ctx>,
+        round: Round,
+        replace_on_conflict: bool,
     ) -> Option<Output<ValueId<Ctx>>> {
         let total_weight = self.total_weight();
         let per_round =
@@ -308,7 +377,9 @@ where
             return None;
         };
 
-        match per_round.add(vote.clone(), validator.voting_power()) {
+        let weight = validator.voting_power();
+
+        match per_round.add(vote.clone(), weight, replace_on_conflict) {
             Ok(()) => (),
             Err(RecordVoteError::ConflictingVote {
                 existing,
@@ -320,7 +391,12 @@ where
                     conflicting, existing
                 );
                 self.evidence.add(existing, conflicting);
-                return None;
+
+                // A certified vote has already superseded the stored one inside
+                // `add`; a network vote is discarded.
+                if !replace_on_conflict {
+                    return None;
+                }
             }
         }
 
@@ -331,6 +407,27 @@ where
             self.threshold_params,
             total_weight,
         );
+
+        // When a value reaches a quorum, cache the corresponding certificate the
+        // first time it is observed for this round. Only polka (prevote) certificates
+        // are built today; a precommit branch could build commit certificates here too.
+        if let Threshold::Value(value_id) = &threshold {
+            if vote.vote_type() == VoteType::Prevote && per_round.polka_certificate.is_none() {
+                let value = NilOrVal::Val(value_id.clone());
+                let prevotes = per_round
+                    .received_votes
+                    .iter()
+                    .filter(|v| v.vote_type() == VoteType::Prevote && v.value() == &value)
+                    .cloned()
+                    .collect();
+                per_round.polka_certificate = Some(PolkaCertificate::new(
+                    vote.height(),
+                    vote.round(),
+                    value_id.clone(),
+                    prevotes,
+                ));
+            }
+        }
 
         let skip_round = if vote.round() > round
             && self
@@ -372,9 +469,45 @@ where
         })
     }
 
-    /// Prunes all stored votes from rounds less than `min_round`.
-    pub fn prune_votes(&mut self, min_round: Round) {
-        self.per_round.retain(|round, _| *round >= min_round);
+    /// Return the polka certificate for the given round and value, if one has
+    /// been observed.
+    pub fn polka_certificate(
+        &self,
+        round: Round,
+        value_id: &ValueId<Ctx>,
+    ) -> Option<&PolkaCertificate<Ctx>> {
+        self.per_round.get(&round).and_then(|per_round| {
+            per_round
+                .polka_certificate
+                .as_ref()
+                .filter(|cert| &cert.value_id == value_id)
+        })
+    }
+
+    /// Return the commit certificate for the given round and value, if one has
+    /// been recorded.
+    pub fn commit_certificate(
+        &self,
+        round: Round,
+        value_id: &ValueId<Ctx>,
+    ) -> Option<&ExtendedCommitCertificate<Ctx>> {
+        self.commit_certificate_for_round(round)
+            .filter(|cert| &cert.value_id == value_id)
+    }
+
+    /// Return the commit certificate recorded for the given round, if any.
+    pub fn commit_certificate_for_round(
+        &self,
+        round: Round,
+    ) -> Option<&ExtendedCommitCertificate<Ctx>> {
+        self.commit_certificates.get(&round)
+    }
+
+    /// Record a commit certificate received from outside the vote keeper, such
+    /// as one carried by the sync protocol.
+    pub fn store_commit_certificate(&mut self, certificate: ExtendedCommitCertificate<Ctx>) {
+        self.commit_certificates
+            .insert(certificate.round, certificate);
     }
 
     /// Return the stored vote that conflicts with `vote` — same validator, same vote type,

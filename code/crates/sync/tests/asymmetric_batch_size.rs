@@ -7,8 +7,7 @@ use std::ops::RangeInclusive;
 use arc_malachitebft_sync::handle::Input;
 use arc_malachitebft_sync::scoring::SyncResult;
 use arc_malachitebft_sync::{
-    Config, Effect, HeightStartType, InboundRequestId, Metrics, PeerId, Status, ValueRequest,
-    ValueResponse,
+    Config, Effect, InboundRequestId, Metrics, PeerId, Status, ValueRequest, ValueResponse,
 };
 use arc_malachitebft_test::{Height, TestContext};
 use malachitebft_core_types::utils::height::HeightRangeExt;
@@ -77,7 +76,7 @@ fn server_with_a_smaller_batch_size_serves_a_prefix_and_the_client_advances() {
     drive_input_numbering_requests(
         &mut client,
         &client_metrics,
-        Input::StartedHeight(Height::new(1), HeightStartType::Start),
+        Input::StartedHeight(Height::new(1)),
         "req",
         &mut next_id,
     )

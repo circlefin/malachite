@@ -22,3 +22,6 @@ time = { workspace = true, optional = true }
 [features]
 std = []
 debug = ["std", "dep:time"]
+
+[lints]
+workspace = true

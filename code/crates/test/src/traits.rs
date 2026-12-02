@@ -5,6 +5,8 @@ use malachitebft_core_types::{PrivateKey, PublicKey, VotingPower};
 
 use crate::node::Node;
 
+pub use libp2p_identity::PeerId;
+
 #[derive(Copy, Clone, Debug)]
 pub struct MakeConfigSettings {
     pub runtime: RuntimeConfig,
@@ -15,7 +17,15 @@ pub struct MakeConfigSettings {
 }
 
 pub trait CanMakeConfig: Node {
-    fn make_config(index: usize, total: usize, settings: MakeConfigSettings) -> Self::Config;
+    /// Build config for node `index` out of `total` nodes.
+    ///
+    /// `peer_ids[j]` is embedded as `/p2p/<peer_id>` in `persistent_peers`.
+    fn make_config(
+        index: usize,
+        total: usize,
+        settings: MakeConfigSettings,
+        peer_ids: &[PeerId],
+    ) -> Self::Config;
 }
 
 pub trait CanMakeDistributedConfig: Node {

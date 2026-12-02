@@ -2,6 +2,7 @@
 
 ## Changelog
 * 2026-03-10: Initial draft
+* 2026-07-23: Surface rejected inputs — `push` returns `Result<(), PushRejection>`; `buffer_input` logs drops by cause
 
 ## Context
 
@@ -47,13 +48,13 @@ pub input_queue: BoundedQueue<Ctx::Height, Input<Ctx>>
 
 When the queue is full and a new height arrives:
 
-| Condition | Action |
-|---|---|
-| Index already exists, per-key capacity not reached | Append to existing `Vec` — succeeds |
-| Index already exists, per-key capacity reached | Reject — returns `false` |
-| Queue not full | Insert new entry — succeeds |
-| Queue full, new index < max index | Evict highest index, insert new — succeeds |
-| Queue full, new index >= max index | Reject — returns `false` |
+| Condition | Action | `push` result |
+|---|---|---|
+| Index already exists, per-key capacity not reached | Append to existing `Vec` | `Ok(())` |
+| Index already exists, per-key capacity reached | Reject | `Err(PushRejection::PerKeyFull)` |
+| Queue not full | Insert new entry | `Ok(())` |
+| Queue full, new index < max index | Evict highest index, insert new | `Ok(())` |
+| Queue full, new index >= max index | Reject | `Err(PushRejection::QueueFull)` |
 
 This policy prioritizes messages for nearer heights (which the node will reach sooner) over more
 distant ones. The `BTreeMap::last_entry()` method provides O(log n) access to the highest index.
@@ -119,9 +120,6 @@ When the node advances to a new height via `StartHeight`:
      the current height.
    - Each extracted input is replayed through `handle_input()`.
 
-On restart (`is_restart == true`), buffered inputs are taken (to free memory) but **not** replayed,
-because the WAL handles state recovery instead.
-
 ### Signature Verification
 
 Buffered messages bypass signature and proposer verification at buffer time. Verification requires
@@ -147,11 +145,30 @@ The sync module uses a separate `BoundedQueue` instance (`sync_queue`) with capa
 
 ### Metrics
 
-Two metrics are updated on every `buffer_input()` and `take_pending_inputs()` call (when the
+Two gauges are updated on every `buffer_input()` and `take_pending_inputs()` call (when the
 `metrics` feature is enabled):
 
 - `queue_heights`: number of unique heights currently buffered (`len()`)
 - `queue_size`: total number of messages buffered across all heights (`size()`)
+
+These gauges surface how full the queue is — the leading signal of backpressure building up.
+
+### Drop logging
+
+When `buffer_input()` rejects a value (the queue is full), it emits a `warn` log at the drop site
+with the `height`, `round`, message `kind` (`vote` / `proposal` / `proposed_value` / `other`), and
+`cause`:
+
+- `per_height_capacity` — the per-height capacity for the buffered height was reached.
+- `queue_height_capacity` — the queue reached its height capacity and the height was not nearer than
+  the highest already-buffered one.
+
+A drop means the node is shedding future-height or pre-initialization messages, which helps
+distinguish shedding from network delay as a cause of stalled progress. No dedicated drop counter is
+maintained: drops here are a rare, incident-shaped event (a node lagging far behind, or abnormal
+future-message volume), the `queue_size` gauge already trends the backpressure that precedes them,
+and the log carries the per-drop `height` / `round` context a counter cannot. See the PR discussion
+for the trade-off.
 
 ### StateDump
 

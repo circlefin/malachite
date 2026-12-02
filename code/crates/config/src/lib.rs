@@ -328,9 +328,16 @@ impl FromStr for BootstrapProtocol {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Selector {
-    #[default]
+    /// Selects outbound candidates round-robin across the Kademlia k-buckets, completing
+    /// with random discovered peers when the buckets do not hold enough candidates.
+    /// Spreads connections over the keyspace but is agnostic to how valuable a peer is.
     Kademlia,
+    /// Selects outbound candidates uniformly at random among the discovered peers.
     Random,
+    /// Selects outbound candidates by descending peer score, preferring higher-scored
+    /// peers (e.g. validators and persistent peers). Requires GossipSub peer scoring.
+    #[default]
+    Score,
 }
 
 impl Selector {
@@ -338,6 +345,7 @@ impl Selector {
         match self {
             Self::Kademlia => "kademlia",
             Self::Random => "random",
+            Self::Score => "score",
         }
     }
 }
@@ -349,8 +357,9 @@ impl FromStr for Selector {
         match s {
             "kademlia" => Ok(Self::Kademlia),
             "random" => Ok(Self::Random),
+            "score" => Ok(Self::Score),
             e => Err(format!(
-                "unknown selector: {e}, available: kademlia, random"
+                "unknown selector: {e}, available: kademlia, random, score"
             )),
         }
     }
@@ -514,6 +523,10 @@ impl GossipSubConfig {
 
     pub fn enable_peer_scoring(&self) -> bool {
         self.enable_peer_scoring
+    }
+
+    pub fn set_enable_peer_scoring(&mut self, enable_peer_scoring: bool) {
+        self.enable_peer_scoring = enable_peer_scoring;
     }
 
     pub fn enable_explicit_peering(&self) -> bool {

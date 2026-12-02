@@ -1,3 +1,4 @@
+use crate::handle::driver::retry_pending_vote;
 use crate::prelude::*;
 
 #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
@@ -47,6 +48,9 @@ where
                 );
             }
         };
+
+        // After the republishing above, so that a vote signed now goes out once.
+        retry_pending_vote(co, state, metrics).await?;
     }
 
     #[cfg(feature = "metrics")]

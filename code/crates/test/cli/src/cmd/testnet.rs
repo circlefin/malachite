@@ -172,6 +172,11 @@ where
 
     let genesis = crate::new::generate_genesis(node, public_keys, deterministic);
 
+    let peer_ids: Vec<_> = private_keys
+        .iter()
+        .map(|pk| node.get_keypair((*pk).clone()).public().to_peer_id())
+        .collect();
+
     for (i, private_key) in private_keys.iter().enumerate().take(nodes) {
         // Use home directory `home_dir/<index>`
         let node_home_dir = home_dir.join(i.to_string());
@@ -191,7 +196,7 @@ where
         // Save config
         save_config::<N>(
             &args.get_config_file_path()?,
-            &N::make_config(i, nodes, settings),
+            &N::make_config(i, nodes, settings, &peer_ids),
         )?;
 
         // Save private key

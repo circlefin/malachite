@@ -30,9 +30,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use eyre::Result;
-use malachitebft_core_consensus::{LocallyProposedValue, ProposedValue};
-use malachitebft_core_types::{CommitCertificate, LinearTimeouts, NilOrVal, Round, Validity};
+use malachitebft_core_consensus::LocallyProposedValue;
+use malachitebft_core_types::{LinearTimeouts, NilOrVal, Round, Validity};
 use malachitebft_engine_byzantine::config::make_rng;
 use malachitebft_engine_byzantine::{Amnesia, Trigger};
 use rand::rngs::StdRng;
@@ -208,14 +207,5 @@ impl Middleware for ByzantineMiddleware {
         self.amnesia
             .record_proposed_value(height, round, value.id());
         self.inner.get_validity(ctx, height, round, value)
-    }
-
-    fn on_commit(
-        &self,
-        ctx: &TestContext,
-        certificate: &CommitCertificate<TestContext>,
-        proposal: &ProposedValue<TestContext>,
-    ) -> Result<()> {
-        self.inner.on_commit(ctx, certificate, proposal)
     }
 }

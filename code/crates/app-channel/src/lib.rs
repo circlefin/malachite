@@ -19,8 +19,11 @@ pub mod spawn;
 mod msgs;
 pub use msgs::{
     AppMsg, Channels, ConsensusMsg, ConsensusRequest, ConsensusRequestError, NetworkMsg,
-    NetworkRequest, Reply,
+    NetworkRequest, Reply, SyncRequest,
 };
+
+/// One peer's resolved tip hash, returned by [`SyncRequest::probe_peer_tips`].
+pub use malachitebft_engine::sync::PeerTip;
 
 mod run;
 pub use run::*;

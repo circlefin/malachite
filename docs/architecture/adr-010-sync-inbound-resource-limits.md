@@ -235,6 +235,10 @@ Accepted
   removed immediately.
 - `parallel_requests` now serves two symmetric roles. Changing its meaning in
   the future requires splitting it into separate outbound and inbound settings.
+- The limits bound the requests that the engine waits for, not the work that
+  the host does for them. When the engine times out or aborts a request, the
+  host can still be reading the decided values. The host must bound that work
+  itself.
 
 ### Neutral
 

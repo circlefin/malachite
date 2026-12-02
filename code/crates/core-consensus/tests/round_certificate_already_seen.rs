@@ -38,7 +38,7 @@ impl EffectCounts {
             WalAppend(_, _, r) => r.resume_with(()),
             VerifySignature(_, _, r) => r.resume_with(true),
             VerifyCommitCertificate(_, _, _, r) => r.resume_with(Ok(())),
-            SignVote(vote, r) => r.resume_with(SignedVote::new(vote, Signature::test())),
+            SignVote(vote, r) => r.resume_with(Some(SignedVote::new(vote, Signature::test()))),
             _ => Resume::Continue,
         })
     }
@@ -111,7 +111,6 @@ fn started_state() -> (Vec<Validator>, State<TestContext>, Metrics, EffectCounts
         Input::StartHeight(
             Height::new(1),
             ValidatorSet::new(validators.clone()),
-            false,
             None,
             Default::default(),
         ),
@@ -353,41 +352,4 @@ fn resent_skip_round_certificate_skips_verify_and_wal() {
 
     assert_eq!(counts.verify_round_certificate.get(), 1);
     assert_eq!(counts.wal_append_vote.get(), wal_after_first);
-}
-
-#[test]
-fn same_height_restart_allows_the_same_certificate_again() {
-    let (validators, mut state, metrics, counts) = started_state();
-    let round = Round::new(0);
-    let certificate = precommit_value_certificate(&validators, round, &[0, 1, 2]);
-
-    drive(
-        &mut state,
-        &metrics,
-        &counts,
-        Input::RoundCertificate(certificate.clone()),
-    );
-    assert_eq!(counts.verify_round_certificate.get(), 1);
-
-    drive(
-        &mut state,
-        &metrics,
-        &counts,
-        Input::StartHeight(
-            Height::new(1),
-            ValidatorSet::new(validators.clone()),
-            true,
-            None,
-            Default::default(),
-        ),
-    );
-
-    drive(
-        &mut state,
-        &metrics,
-        &counts,
-        Input::RoundCertificate(certificate),
-    );
-
-    assert_eq!(counts.verify_round_certificate.get(), 2);
 }

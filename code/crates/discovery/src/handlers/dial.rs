@@ -150,6 +150,25 @@ where
             }
         }
 
+        // Enforce `persistent_peers_only` here, at connection establishment, rather
+        // than only on the identify path. The peer id is authenticated by the noise
+        // handshake, so the policy has everything it needs at this point, and
+        // rust-libp2p does not guarantee that identify runs before any other
+        // protocol, so admission must not depend on the peer identifying.
+        //
+        // Dials started by discovery are already gated by `may_dial_under_policy`,
+        // so in practice this fires on inbound connections.
+        if !self.allows_peer_under_policy(&peer_id) {
+            warn!(
+                peer = %peer_id, %connection_id,
+                "Rejecting connection from non-persistent peer as persistent_peers_only mode is on"
+            );
+
+            self.reject_unaccepted_connection(swarm, peer_id, connection_id);
+
+            return;
+        }
+
         // This check is necessary to handle the case where two
         // nodes dial each other at the same time, which can lead
         // to a connection established (dialer) event for one node
@@ -307,11 +326,13 @@ fn is_not_own_address<'a>(
 mod tests {
     use std::str::FromStr;
 
+    use libp2p::core::{transport::PortUse, Endpoint};
     use libp2p::multiaddr::Protocol;
     use libp2p::swarm::dummy;
     use malachitebft_metrics::Registry;
 
-    use crate::config::Config;
+    use crate::config::{BootstrapProtocol, Config};
+    use crate::State;
 
     use super::*;
 
@@ -418,6 +439,71 @@ mod tests {
             discovery.controller.dial.queue_len(),
             0,
             "sender-supplied non-persistent peers must not consume dial queue slots"
+        );
+    }
+
+    fn dialer(address: Multiaddr) -> ConnectedPoint {
+        ConnectedPoint::Dialer {
+            address,
+            role_override: Endpoint::Dialer,
+            port_use: PortUse::Reuse,
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_connection_frees_dial_slot_while_extending() {
+        // Rejecting at connection establishment must free dial.in_progress right
+        // away. Queuing a close instead would deadlock while Extending: can_close
+        // requires Idle, and Idle waits for in_progress to empty.
+        let mut config = Config::new(true);
+        config.set_persistent_peers_only(true);
+        config.set_bootstrap_protocol(BootstrapProtocol::Full);
+        config.set_peers_bounds(1, 1);
+
+        let mut registry = Registry::default();
+        let mut discovery: Discovery<dummy::Behaviour> =
+            Discovery::new(config, vec![], &mut registry);
+        discovery.state = State::Extending(1);
+
+        let peer_id = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(1);
+        let addr: Multiaddr = "/ip4/10.0.0.2/tcp/26656".parse().unwrap();
+        discovery.controller.dial.register_in_progress(
+            connection_id,
+            DialData::new(Some(peer_id), vec![addr.clone()]),
+        );
+
+        let mut swarm = build_swarm();
+        discovery.handle_connection(&mut swarm, peer_id, connection_id, dialer(addr));
+
+        assert!(
+            discovery.controller.dial.is_idle().0,
+            "rejected peer must free its dial slot"
+        );
+        assert_eq!(
+            discovery.state,
+            State::Idle,
+            "freeing the last dial must let extension finish"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_peer_is_admitted_at_connect_when_persistent_peers_only_off() {
+        let mut discovery = discovery(false, vec![]);
+        let mut swarm = build_swarm();
+        let peer_id = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(1);
+        let addr: Multiaddr = "/ip4/10.0.0.2/tcp/26656".parse().unwrap();
+        discovery.controller.dial.register_in_progress(
+            connection_id,
+            DialData::new(Some(peer_id), vec![addr.clone()]),
+        );
+
+        discovery.handle_connection(&mut swarm, peer_id, connection_id, dialer(addr));
+
+        assert!(
+            !discovery.controller.dial.is_idle().0,
+            "an admitted connection keeps its dial slot until identify"
         );
     }
 }

@@ -1,4 +1,3 @@
-use async_trait::async_trait;
 use bytes::Bytes;
 use libp2p::futures::{io, AsyncRead, AsyncWrite};
 use libp2p::StreamProtocol;
@@ -17,7 +16,6 @@ impl Codec {
     }
 }
 
-#[async_trait]
 impl libp2p::request_response::Codec for Codec {
     type Protocol = StreamProtocol;
 

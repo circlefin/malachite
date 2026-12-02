@@ -1,6 +1,92 @@
 # Breaking Changes
 
-## Unreleased
+Breaking changes for the next release are collected in
+[`.breaking-changes`](./.breaking-changes/README.md).
+
+<!-- towncrier breaking changes start -->
+
+## 0.9.0
+
+### `malachitebft-app`
+
+- `spawn_consensus_actor` takes a `value_admission: ValueAdmissionPublisher<Ctx>` after `tx_event`, passed on to `Consensus::spawn`.
+- `spawn_node_actor` now also returns a `watch::Receiver<Option<String>>` holding the safety-hang reason. Callers must destructure the third value.
+
+### `malachitebft-app-channel`
+
+- Added a `certificate_value_id: ValueId<Ctx>` field to `AppMsg::ProcessSyncedValue`, carrying the id the commit certificate covers. Applications that match this variant literally must add the field, and should compare it against the id they derive from `value_bytes`: a difference means the peer served bytes the certificate does not cover and should be reported as `SyncedValueOutcome::PeerFault`.
+- Added a public `value_admission: ValueAdmissionReader<Ctx>` field to `Channels`. Code that destructures `Channels` exhaustively must add it.
+- Added a `safety_hang: watch::Receiver<Option<String>>` field to `EngineHandle`, holding the reason once the Node enters the safety-hang state, and a matching third parameter to `EngineHandle::new`. Code that builds an `EngineHandle` literally or calls `EngineHandle::new` must pass the receiver; `EngineBuilder::build` now fills it in.
+- The connector no longer waits for the application to answer `AppMsg::GetDecidedValues` and `AppMsg::GetHistoryMinHeight` before it forwards the next message. An application can now receive several of these requests before it answers the first one. Applications that answer them outside their main loop must limit the number of reads that run at the same time. These applications can also receive other messages, for example `AppMsg::Decided` and `AppMsg::Finalized`, before they answer, so the history can change during a read. When value sync stops waiting for a request after its timeout, the connector closes the reply, and `reply.send` fails after that.
+- The `AppMsg::Finalized` reply is `Reply<HeightParams<Ctx>>` instead of `Reply<Next<Ctx>>`: send `params` where you sent `Next::Start(height, params)`, and consensus starts the height after the finalized one. `ConsensusMsg::RestartHeight` is removed.
+
+### `malachitebft-config`
+
+- Added a `Selector::Score` variant and changed the default `selector` from `kademlia` to `score`. Deployments that enable discovery must set `enable_peer_scoring = true` or pin `selector = "kademlia"` / `"random"`, otherwise the node fails at startup (see `malachitebft-network`). Configurations with discovery disabled are unaffected.
+
+### `malachitebft-core-consensus`
+
+- `Resume::SignedVote` and `Resume::SignedProposal` now carry an `Option`, resuming with `None` when the signer declined to sign. Handlers for `Effect::SignVote` and `Effect::SignProposal` must adjust; one backed by a signer that cannot refuse resumes with `Some(..)`.
+- `Input` has a new `Abstained(RecordKind, Round)` variant, recording that the signer declined a message of that kind for that round. It is persisted to the WAL and consumed by `ReplayIndex` before replay begins, so applying it is a no-op. Exhaustive matches on `Input` must adjust.
+- `Effect::StartRound` now carries a `ValueAdmission<Ctx>` snapshot of the per-round cap before its resume value. Custom effect handlers that match this variant must add the field, and should make the snapshot available to the application before notifying it, as the engine does through the `ValueAdmissionPublisher` given to `Consensus::spawn`.
+- Removed the restart flag, the third field of `Input::StartHeight`, which is now `StartHeight(height, validator_set, target_time, vote_extension_policy)`.
+
+### `malachitebft-core-driver`
+
+- Removed the `Driver::commit_certificates()` and `Driver::polka_certificates()` slice accessors. Commit and polka certificates are now owned by the `VoteKeeper`; query a single certificate via `Driver::commit_certificate(round, value_id)` / `Driver::polka_certificate(round, value_id)`.
+- Removed `Driver::prune_votes_and_certificates`. Callers that pruned earlier-round votes after a local lock must stop; those rounds keep a live tally for the height.
+
+### `malachitebft-core-votekeeper`
+
+- Removed `VoteKeeper::prune_votes`. Earlier-round votes and polka certificates are no longer dropped when the node locks in a later round.
+
+### `malachitebft-discovery`
+
+- `NetworkEvent::Kademlia` now holds a `Box<kad::Event>` instead of a `kad::Event`. Code that matches on it must dereference the box.
+- Added a `Selector::Score` variant and changed the default from `Selector::Kademlia` to `Selector::Score`. Code that matches `Selector` exhaustively must handle the new variant, and integrations relying on `Selector::default()` now get score-based selection.
+- Added `DiscoveryClient::peer_score(&self, peer: &PeerId) -> Option<f64>` as a required method, used to rank outbound candidates. Custom implementors must add it, returning `None` when no score source is available.
+- `repair_outbound_peers` no longer promotes an arbitrary inbound peer to outbound: only peers pinned by peer id in the configured persistent peers, or recorded via `Discovery::mark_verified_validator`, are eligible. Integrations that relied on any inbound peer being promoted must call `mark_verified_validator` for peers they consider trusted, or accept repair proceeding through the selector instead.
+
+### `malachitebft-engine`
+
+- Added a `certificate_value_id: ValueId<Ctx>` field to `HostMsg::ProcessSyncedValue`, carrying the id the commit certificate covers. Hosts that build or match this variant literally must add the field.
+- `Consensus::spawn` takes a `value_admission: ValueAdmissionPublisher<Ctx>` after `tx_event`, which the actor keeps up to date with what consensus would keep at the per-round cap. Callers create one with `ValueAdmissionPublisher::new()` and give its `reader()` to the application.
+- Removed `host::Next`. The `HostMsg::Finalized` reply port takes `HeightParams<Ctx>`: send `params` where you sent `Next::Start(height, params)`, and consensus starts the height after the finalized one. Removed `consensus::Msg::RestartHeight` and `CommitGeneration`; `Msg::DecisionCommitted` carries only the height. Once consensus has started, `Msg::StartHeight` must carry the height after the current one, otherwise the consensus actor stops. `Event::StartedHeight` carries only the height, and `sync::Msg::StartedHeight` no longer takes a `HeightStartType`.
+
+### `malachitebft-metrics`
+
+- Removed `DropReason::Restart`.
+
+### `malachitebft-network`
+
+- `PersistentPeerError::AmbiguousTransportAddress` carries the address that conflicts. Two persistent peers cannot use the same transport address with different PeerIds. The comparison uses the full address before `/p2p`. `PersistentPeerError` is `non_exhaustive`.
+- Every persistent peer address must include a PeerId, for example `/ip4/1.2.3.4/tcp/9000/p2p/12D3KooW...`. `spawn` returns an error when an address has no `/p2p/<peer_id>` component. `add_persistent_peer` returns `PersistentPeerError::PeerIdRequired` with that address. `remove_persistent_peer` returns `NotFound` when the address is not stored. A peer-only address (`/p2p/<peer_id>` with no transport) is valid. Startup rejects an exact duplicate address with `AlreadyExists`.
+- On Identify, the node compares the connection remote address with each configured persistent peer. It rejects the connection when the PeerId differs. It does not compare Identify listen addresses. A `/dns` persistent peer address does not equal an IP remote address, so this check does not apply to it. The dial still checks the PeerId in the address.
+- Added `Config::validate_selector` and the `SelectorError` type. `spawn` now calls it and returns an error when discovery is enabled with `Selector::Score` but the node has no gossipsub peer scoring — either because the pub-sub protocol is not gossipsub, consensus is disabled, or `gossipsub.enable_peer_scoring` is `false`. Since `Selector::Score` is the new default, any integration that enables discovery must enable peer scoring or pick another selector.
+- The `broadcast` field of `Behaviour` and `NetworkEvent::Broadcast` now use the types of libp2p-scatter 0.6 instead of 0.3. Code that uses these types directly must use the 0.6 API: `broadcast`, `unsubscribe` and `peers` take the `Topic` by value, `broadcast` returns a `Result`, `subscribed` returns `Topic` values, and `Config::max_buf_size` is now `Config::max_message_size`, which limits the payload instead of the whole message.
+
+### `malachitebft-signing`
+
+- `Signer::sign_vote` and `Signer::sign_proposal` now return an `Option`, so a signer can decline to sign without that being an error. `Ok(None)` is a refusal: the signer was reachable and healthy and answered "not this one", and it answers the same way on a retry. `Err` keeps its meaning — the signer could not be consulted or could not answer. Implementations that can never refuse, such as a local key, return `Ok(Some(..))` unconditionally.
+    - Old: `sign_vote(&self, vote: Ctx::Vote) -> Result<SignedMessage<Ctx, Ctx::Vote>, Error>`
+    - New: `sign_vote(&self, vote: Ctx::Vote) -> Result<Option<SignedMessage<Ctx, Ctx::Vote>>, Error>`
+    - Old: `sign_proposal(&self, proposal: Ctx::Proposal) -> Result<SignedMessage<Ctx, Ctx::Proposal>, Error>`
+    - New: `sign_proposal(&self, proposal: Ctx::Proposal) -> Result<Option<SignedMessage<Ctx, Ctx::Proposal>>, Error>`
+
+### `malachitebft-sync`
+
+- Removed `HeightStartType` and `State::clear_pending_requests`. `Input::StartedHeight` carries only the height.
+
+### `malachitebft-test`
+
+- `CanMakeConfig::make_config` now takes a `peer_ids: &[PeerId]` argument so generated `persistent_peers` include PeerIds.
+- CLI (`CliApp`) uses the validator private key as the libp2p network identity so testnet-generated PeerIds match at runtime (IT `App` still uses a separate `network_keypair`).
+- Removed `Middleware::on_commit`. Remove its overrides.
+
+### General
+
+- Malachite now uses libp2p 0.57, libp2p-identity 0.3, multiaddr 0.19, libp2p-scatter 0.6 and prometheus-client 0.25. Public types that come from these crates now use the new versions. This covers `Keypair`, `PeerId`, `Multiaddr`, `MessageId`, the `Behaviour` and `NetworkEvent` types of `malachitebft-network`, and the `malachitebft_metrics::prometheus` re-export. Applications must move their own dependencies on these crates to the same versions. With prometheus-client 0.25, `EncodeLabelSet::encode` takes the encoder by `&mut`. The `EncodeLabelSet` and `EncodeLabelValue` derive macros refer to `::prometheus_client`, so a crate that uses them must depend on prometheus-client directly. Importing `malachitebft_metrics::prometheus` under that name is not enough.
+
 
 ## 0.8.1
 

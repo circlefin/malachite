@@ -1,14 +1,16 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use core::mem::size_of;
+use std::sync::Arc;
 
 use malachitebft_core_types::{
-    NilOrVal, SignedExtension, SignedMessage, SignedProposal, SignedVote, ValidatorProof,
+    NilOrVal, Round, SignedExtension, SignedMessage, SignedProposal, SignedVote, ValidatorProof,
     VoteExtensionScope,
 };
 use malachitebft_signing::{Error, Signer, VerificationResult, Verifier};
 
-use crate::{Proposal, TestContext, Vote};
+use crate::middleware::Middleware;
+use crate::{Height, Proposal, TestContext, Vote};
 
 /// Domain-separation tag for vote-extension signatures.
 ///
@@ -139,11 +141,33 @@ impl Verifier<TestContext> for Ed25519Verifier {
 #[derive(Debug)]
 pub struct Ed25519Signer {
     private_key: PrivateKey,
+    middleware: Option<Arc<dyn Middleware>>,
 }
 
 impl Ed25519Signer {
     pub fn new(private_key: PrivateKey) -> Self {
-        Self { private_key }
+        Self {
+            private_key,
+            middleware: None,
+        }
+    }
+
+    /// A signer that fails to sign the votes and proposals for which
+    /// [`Middleware::fail_signing`] returns true.
+    pub fn with_middleware(private_key: PrivateKey, middleware: Arc<dyn Middleware>) -> Self {
+        Self {
+            private_key,
+            middleware: Some(middleware),
+        }
+    }
+
+    fn fail_signing(&self, height: Height, round: Round) -> Result<(), Error> {
+        match &self.middleware {
+            Some(middleware) if middleware.fail_signing(height, round) => {
+                Err(Error::from_source("simulated signer outage"))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn private_key(&self) -> &PrivateKey {
@@ -205,17 +229,21 @@ impl Verifier<TestContext> for Ed25519Signer {
 
 #[async_trait]
 impl Signer<TestContext> for Ed25519Signer {
-    async fn sign_vote(&self, vote: Vote) -> Result<SignedVote<TestContext>, Error> {
+    /// A local key never refuses, so this is always `Some`.
+    async fn sign_vote(&self, vote: Vote) -> Result<Option<SignedVote<TestContext>>, Error> {
+        self.fail_signing(vote.height, vote.round)?;
         let signature = self.sign(&vote.to_sign_bytes());
-        Ok(SignedVote::new(vote, signature))
+        Ok(Some(SignedVote::new(vote, signature)))
     }
 
+    /// A local key never refuses, so this is always `Some`.
     async fn sign_proposal(
         &self,
         proposal: Proposal,
-    ) -> Result<SignedProposal<TestContext>, Error> {
+    ) -> Result<Option<SignedProposal<TestContext>>, Error> {
+        self.fail_signing(proposal.height, proposal.round)?;
         let signature = self.private_key.sign(&proposal.to_sign_bytes());
-        Ok(SignedProposal::new(proposal, signature))
+        Ok(Some(SignedProposal::new(proposal, signature)))
     }
 
     async fn sign_vote_extension(

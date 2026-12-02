@@ -1,9 +1,7 @@
 use malachitebft_core_types::{Round, SignedProposal, Validity};
 use malachitebft_test::{Address, Height, PrivateKey, Proposal, Signature, TestContext, Value};
 
-use arc_malachitebft_core_driver::proposal_keeper::{
-    EvidenceMap, ProposalKeeper, StoreProposalResult, MAX_EVIDENCE_PER_VALIDATOR,
-};
+use super::{EvidenceMap, ProposalKeeper, StoreProposalResult, MAX_EVIDENCE_PER_VALIDATOR};
 
 fn pk(id: &str) -> PrivateKey {
     let mut seed = [0u8; 32];

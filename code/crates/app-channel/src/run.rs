@@ -2,6 +2,7 @@
 //! Provides the application with a channel for receiving messages from consensus.
 
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use eyre::Result;
@@ -9,6 +10,7 @@ use eyre::Result;
 use malachitebft_engine::consensus::{ConsensusMsg, ConsensusRef};
 use malachitebft_engine::network::{NetworkMsg, NetworkRef};
 use malachitebft_engine::node::NodeRef;
+use malachitebft_engine::sync::{Msg as SyncActorMsg, SyncRef};
 
 pub use malachitebft_engine::network::NetworkIdentity;
 pub use malachitebft_signing::{Signer, Verifier, VerifierExt};
@@ -21,17 +23,29 @@ pub use crate::builder::{
 use crate::app::config::NodeConfig;
 use crate::app::types::codec;
 use crate::app::types::core::Context;
-use crate::msgs::{ConsensusRequest, NetworkRequest};
+use crate::msgs::{ConsensusRequest, NetworkRequest, SyncRequest};
 use crate::{Channels, EngineBuilder};
 
 pub struct EngineHandle {
     pub actor: NodeRef,
     pub handle: JoinHandle<()>,
+    /// Holds the reason once the Node enters the safety-hang state, `None`
+    /// otherwise. It is set before the consensus channel closes, so read it
+    /// with `borrow()` after the channel closes.
+    pub safety_hang: watch::Receiver<Option<String>>,
 }
 
 impl EngineHandle {
-    pub fn new(actor: NodeRef, handle: JoinHandle<()>) -> Self {
-        Self { actor, handle }
+    pub fn new(
+        actor: NodeRef,
+        handle: JoinHandle<()>,
+        safety_hang: watch::Receiver<Option<String>>,
+    ) -> Self {
+        Self {
+            actor,
+            handle,
+            safety_hang,
+        }
     }
 }
 
@@ -135,6 +149,25 @@ pub(crate) fn spawn_network_request_task<Ctx>(
                         network.cast(NetworkMsg::UpdatePersistentPeers(op, reply.into()))
                     {
                         tracing::error!(%error, "Failed to send update persistent peers request");
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub(crate) fn spawn_sync_request_task<Ctx>(
+    mut rx_request: Receiver<SyncRequest<Ctx>>,
+    sync: SyncRef<Ctx>,
+) where
+    Ctx: Context,
+{
+    tokio::spawn(async move {
+        while let Some(msg) = rx_request.recv().await {
+            match msg {
+                SyncRequest::ProbePeerTips { reply } => {
+                    if let Err(error) = sync.cast(SyncActorMsg::ProbePeerTips { reply }) {
+                        tracing::error!(%error, "Failed to send ProbePeerTips request to sync");
                     }
                 }
             }

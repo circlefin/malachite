@@ -4,5 +4,7 @@ mod extended_commit;
 mod node_supervisor;
 mod sync;
 mod validator_proof;
+mod value_admission;
 mod vote_extension;
+mod wal_actor;
 mod wal_codec;

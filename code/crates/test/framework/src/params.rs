@@ -82,6 +82,12 @@ impl TestParams {
         // When discovery is enabled, set reasonable defaults for outbound peers
         if self.enable_discovery {
             config.consensus.p2p.discovery.num_outbound_peers = 3;
+
+            // The default selector ranks outbound candidates by their gossipsub peer
+            // score, which is only available once peer scoring is on.
+            if let PubSubProtocol::GossipSub(gossipsub) = &mut config.consensus.p2p.protocol {
+                gossipsub.set_enable_peer_scoring(true);
+            }
         }
 
         config.test.max_block_size = self.block_size;

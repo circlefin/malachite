@@ -1,10 +1,8 @@
-#![allow(clippy::bool_assert_comparison)]
-
 use malachitebft_core_types::{NilOrVal, Round};
 use malachitebft_test::{Address, Height, TestContext, ValueId, Vote};
 
-use arc_malachitebft_core_votekeeper::count::VoteCount;
-use arc_malachitebft_core_votekeeper::{Threshold, ThresholdParam};
+use super::VoteCount;
+use crate::{Threshold, ThresholdParam};
 
 #[test]
 fn vote_count_nil() {

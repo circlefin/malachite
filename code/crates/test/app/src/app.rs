@@ -5,7 +5,7 @@ use eyre::eyre;
 use tokio::time::sleep;
 use tracing::{debug, error, info};
 
-use malachitebft_app_channel::app::engine::host::{HeightParams, Next, SyncedValueOutcome};
+use malachitebft_app_channel::app::engine::host::{HeightParams, SyncedValueOutcome};
 use malachitebft_app_channel::app::streaming::StreamContent;
 use malachitebft_app_channel::app::types::core::utils::height::HeightRangeExt;
 use malachitebft_app_channel::app::types::core::{
@@ -115,6 +115,14 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
                 reply_value,
             } => {
                 info!(%height, %round, %proposer, ?role, "Started round");
+
+                // Consensus publishes the round's snapshot before it sends `StartedRound`, so it
+                // covers this height, unless consensus is not running yet and admits every value.
+                let published = channels.value_admission.snapshot().height();
+                assert!(
+                    published.is_none() || published == Some(height),
+                    "published value admission covers {published:?}, round started at {height}"
+                );
 
                 reload_log_level(height, round);
 
@@ -361,33 +369,17 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
                     certificate,
                     extensions,
                 );
-                match state.finalize(certificate).await {
-                    Ok(_) => {
-                        // And then we instruct consensus to start the next height
-                        // NOTE: `current_height` has already been incremented in `finalize()`
-                        let params = height_params(state, state.current_height);
+                if let Err(e) = state.finalize(certificate).await {
+                    error!("Finalize failed at height {}: {e}", state.current_height);
+                    return Err(e);
+                }
 
-                        if reply
-                            .send(Next::Start(state.current_height, params))
-                            .is_err()
-                        {
-                            error!("Failed to send StartHeight reply");
-                        }
-                    }
-                    Err(e) => {
-                        // Commit failed, restart the height
-                        error!("Commit failed: {e}");
-                        error!("Restarting height {}", state.current_height);
+                // And then we instruct consensus to start the next height
+                // NOTE: `current_height` has already been incremented in `finalize()`
+                let params = height_params(state, state.current_height);
 
-                        let params = height_params(state, state.current_height);
-
-                        if reply
-                            .send(Next::Restart(state.current_height, params))
-                            .is_err()
-                        {
-                            error!("Failed to send RestartHeight reply");
-                        }
-                    }
+                if reply.send(params).is_err() {
+                    error!("Failed to send StartHeight reply");
                 }
 
                 if state.config.test.target_time.is_none() {
@@ -406,6 +398,7 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
                 round,
                 proposer,
                 value_bytes,
+                certificate_value_id,
                 reply,
             } => {
                 info!(%height, %round, "Processing synced value");
@@ -415,6 +408,9 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
                     .is_some_and(|m| m.fail_synced_value_processing(&state.ctx, height, round));
                 let fail_decode = middleware
                     .is_some_and(|m| m.fail_synced_value_decode(&state.ctx, height, round));
+                let value_bytes = middleware
+                    .and_then(|m| m.replace_synced_value_bytes(&state.ctx, height, round))
+                    .unwrap_or(value_bytes);
 
                 let outcome = if fail_processing {
                     // Simulate a local/transient processing failure (e.g. the
@@ -433,26 +429,43 @@ pub async fn run(state: &mut State, channels: &mut Channels<TestContext>) -> eyr
                     };
 
                     if let Some(value) = decoded {
-                        let proposal = ProposedValue {
-                            height,
-                            round,
-                            valid_round: Round::Nil,
-                            proposer,
-                            value,
-                            validity: Validity::Valid,
-                        };
+                        let value_id = value.id();
 
-                        let reply_round = middleware.map_or(round, |m| {
-                            m.synced_value_reply_round(&state.ctx, height, round)
-                        });
+                        if value_id == certificate_value_id {
+                            let proposal = ProposedValue {
+                                height,
+                                round,
+                                valid_round: Round::Nil,
+                                proposer,
+                                value,
+                                validity: Validity::Valid,
+                            };
 
-                        // TODO: We plan to add some validation here in the future.
-                        state.store_synced_value(proposal.clone()).await?;
+                            let reply_round = middleware.map_or(round, |m| {
+                                m.synced_value_reply_round(&state.ctx, height, round)
+                            });
 
-                        SyncedValueOutcome::Verdict(ProposedValue {
-                            round: reply_round,
-                            ..proposal
-                        })
+                            // TODO: We plan to add some validation here in the future.
+                            state.store_synced_value(proposal.clone()).await?;
+
+                            SyncedValueOutcome::Verdict(ProposedValue {
+                                round: reply_round,
+                                ..proposal
+                            })
+                        } else {
+                            // The bytes decode to a value the certificate does not
+                            // cover, so the peer that served them is at fault.
+                            error!(
+                                %height, %round, %value_id, %certificate_value_id,
+                                "Synced value is not the value covered by the commit certificate"
+                            );
+
+                            if let Some(middleware) = middleware {
+                                middleware.on_synced_value_id_mismatch(&state.ctx, height, round);
+                            }
+
+                            SyncedValueOutcome::PeerFault
+                        }
                     } else {
                         error!(%height, %round, "Failed to decode synced value");
                         SyncedValueOutcome::PeerFault

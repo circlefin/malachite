@@ -316,7 +316,6 @@ mod tests {
     fn discovery_enabled() -> Discovery<dummy::Behaviour> {
         let mut config = Config::new(true);
         config.set_bootstrap_protocol(BootstrapProtocol::Full);
-        config.set_selector(crate::config::Selector::Random);
         config.set_peers_bounds(1, 1);
         let mut registry = Registry::default();
         Discovery::new(config, vec![], &mut registry)

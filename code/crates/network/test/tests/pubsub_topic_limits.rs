@@ -1,23 +1,21 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use arc_malachitebft_discovery_test::quic_multiaddr_with_peer_id;
 use malachitebft_config::TransportProtocol;
 use malachitebft_metrics::{export, SharedRegistry};
 use malachitebft_network::handle::{CtrlHandle, RecvHandle};
 use malachitebft_network::{
     spawn, Channel, ChannelNames, Config, DiscoveryConfig, Event, GossipSubConfig, Keypair,
-    NetworkIdentity, PeerId, ProtocolNames, PubSubMaxSizePerTopic, PubSubProtocol,
+    Multiaddr, NetworkIdentity, PeerId, ProtocolNames, PubSubMaxSizePerTopic, PubSubProtocol,
 };
 use rand::Rng;
 use tokio::time::{sleep, timeout};
 
-fn make_config(port: u16, persistent_peers: Vec<u16>) -> Config {
+fn make_config(port: u16, persistent_peers: Vec<Multiaddr>) -> Config {
     Config {
         listen_addr: TransportProtocol::Quic.multiaddr("127.0.0.1", port as usize),
-        persistent_peers: persistent_peers
-            .into_iter()
-            .map(|peer_port| TransportProtocol::Quic.multiaddr("127.0.0.1", peer_port as usize))
-            .collect(),
+        persistent_peers,
         persistent_peers_only: false,
         discovery: DiscoveryConfig {
             enabled: false,
@@ -123,6 +121,9 @@ async fn proposal_parts_limit_is_enforced_before_delivery_and_relay() {
     let relay_keypair = Keypair::generate_ed25519();
     let sender_keypair = Keypair::generate_ed25519();
     let observer_keypair = Keypair::generate_ed25519();
+    let relay_libp2p_peer_id = relay_keypair.public().to_peer_id();
+    let relay_addr =
+        quic_multiaddr_with_peer_id("127.0.0.1", relay_port as usize, relay_libp2p_peer_id);
     let allowed_message = vec![0x2a; 1024];
     let oversized_message = vec![0x2a; allowed_message.len() + 1];
     let proposal_parts_max_payload_size = allowed_message.len();
@@ -148,7 +149,7 @@ async fn proposal_parts_limit_is_enforced_before_delivery_and_relay() {
             observer_keypair,
             None,
         ),
-        make_config(observer_port, vec![relay_port]),
+        make_config(observer_port, vec![relay_addr.clone()]),
         SharedRegistry::global().with_moniker(format!("topic-limit-observer-{base_port}")),
     )
     .await
@@ -160,7 +161,7 @@ async fn proposal_parts_limit_is_enforced_before_delivery_and_relay() {
             sender_keypair,
             None,
         ),
-        make_config(sender_port, vec![relay_port]),
+        make_config(sender_port, vec![relay_addr]),
         SharedRegistry::global().with_moniker(format!("topic-limit-sender-{base_port}")),
     )
     .await

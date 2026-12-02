@@ -229,7 +229,7 @@ where
             async move {
                 while let Ok(event) = rx.recv().await {
                     match &event {
-                        Event::StartedHeight(height, _is_restart) => {
+                        Event::StartedHeight(height) => {
                             current_height.store(height.as_u64() as usize, Ordering::SeqCst);
                         }
                         Event::Decided { .. } => {
@@ -283,7 +283,7 @@ where
                         return TestResult::Failure(failure);
                     }
 
-                    let Event::StartedHeight(height, _is_restart) = event else {
+                    let Event::StartedHeight(height) = event else {
                         continue 'inner;
                     };
 

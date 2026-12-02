@@ -16,6 +16,8 @@ This document provides guidelines and instructions to help you set up your devel
   - [Integration Tests](#integration-tests)
   - [Model-Based Tests (MBT)](#model-based-tests-mbt)
 - [Code Style and Guidelines](#code-style-and-guidelines)
+- [Release Notes](#release-notes)
+- [Breaking Changes](#breaking-changes)
 - [Pull Request Process](#pull-request-process)
 - [Continuous Integration](#continuous-integration)
 
@@ -29,7 +31,7 @@ Please make sure to [read the corresponding section in CONTRIBUTING.md](/CONTRIB
 
 To build and test Malachite, you need the following tools:
 
-- **Rust**: Install the latest stable Rust toolchain using [rustup](https://rustup.rs/)
+- **Rust**: Install [rustup](https://rustup.rs/). The Rust version is pinned in [`rust-toolchain.toml`](rust-toolchain.toml), and rustup installs it on the first build.
 - **Node.js**: Required for running [Quint](https://quint-lang.org)
 - **Quint**: A formal specification language used for our model-based tests
 - **cargo-nextest**: An improved test runner for Rust
@@ -123,6 +125,10 @@ Or run specific integration tests:
 > cargo maelstrom --slots 16
 > ```
 
+### Test Placement
+
+Keep a self-contained test of a data structure, helper, or private implementation detail in an inline `#[cfg(test)]` module. Put tests that exercise public APIs across modules or components in the crate's `tests/` directory. Apply this convention to every new test and correct a mismatched test in any implementation area a PR touches. The [testing notes](docs/testing/README.md#test-placement) contain examples and more detail.
+
 ### Model-Based Tests (MBT)
 
 Model-based tests use formal specifications to generate test scenarios and validate system behavior against them.
@@ -149,13 +155,57 @@ We follow Rust's official style guidelines. Before submitting your code, please 
    cargo lint
    ```
 
+## Release Notes
+
+Each user-visible change needs a release note. A release note is a small file in [`.release-notes/`](.release-notes/README.md). Do not edit `RELEASE_NOTES.md` directly. When we prepare a release, [Towncrier](https://towncrier.readthedocs.io/) builds `RELEASE_NOTES.md` from these files.
+
+Changes to CI or documentation only, and refactors that do not change behavior, do not need a release note.
+
+Run these commands from the repository root:
+
+1. Install Towncrier:
+
+   ```bash
+   python3 -m pip install towncrier==25.8.0
+   ```
+
+2. Create the release note. Replace the ticket and the component:
+
+   ```bash
+   towncrier create -c "Describe the change for users of Malachite" PROJ-1234.engine.md
+   ```
+
+3. Preview the next release notes. This command does not change files:
+
+   ```bash
+   towncrier build --draft --version 0.0.0
+   ```
+
+4. Commit the new file together with your change.
+
+The [release notes guide](.release-notes/README.md) explains how to name the file and what to write in it.
+
+## Breaking Changes
+
+If a change breaks the public API of a crate, also add a breaking change file in [`.breaking-changes/`](.breaking-changes/README.md). Do not edit `BREAKING_CHANGES.md` directly. Towncrier builds it from these files with its own configuration, `towncrier-breaking.toml`.
+
+Use the same steps as for release notes, and add `--config towncrier-breaking.toml` to each `towncrier` command:
+
+```bash
+towncrier create --config towncrier-breaking.toml -c "Describe what users must change" PROJ-1234.core-types.md
+towncrier build --config towncrier-breaking.toml --draft --version 0.0.0
+```
+
+The [breaking changes guide](.breaking-changes/README.md) explains how to name the file and what to write in it.
+
 ## Pull Request Process
 
 1. **Fork the repository** and create your branch from `main`.
 2. **Make your changes** and ensure all tests pass.
 3. **Update documentation** as needed.
-4. **Submit a pull request** with a clear description of the changes and any relevant issue numbers.
-5. **Address any feedback** from code reviewers.
+4. **Add a release note** if the change is visible to users, and a breaking change if it breaks the public API. See [Release Notes](#release-notes) and [Breaking Changes](#breaking-changes).
+5. **Submit a pull request** with a clear description of the changes and any relevant issue numbers.
+6. **Address any feedback** from code reviewers.
 
 When submitting a PR, our CI will automatically run all tests, Clippy checks, and formatting verification.
 
@@ -168,6 +218,7 @@ We use GitHub Actions for continuous integration. The following checks run on ev
 - **Model-Based Tests**: Checks against formal specifications.
 - **Clippy**: Catches common Rust mistakes and enforces best practices.
 - **Formatting**: Ensures consistent code style with rustfmt.
+- **Release Notes**: Renders the release notes and breaking changes with Towncrier when a PR changes them.
 
 ---
 

@@ -49,7 +49,6 @@ fn start_height_with_policy(
         input: Input::StartHeight(
             Height::new(1),
             vs,
-            false,
             None,
             vote_extension_policy
         ),
@@ -205,10 +204,10 @@ impl Counters {
             }
             SignVote(vote, r) => {
                 self.sign_vote.set(self.sign_vote.get() + 1);
-                r.resume_with(SignedVote::new(vote, Signature::test()))
+                r.resume_with(Some(SignedVote::new(vote, Signature::test())))
             }
             SignProposal(proposal, r) => {
-                r.resume_with(SignedProposal::new(proposal, Signature::test()))
+                r.resume_with(Some(SignedProposal::new(proposal, Signature::test())))
             }
             WalAppend(_, entry, r) => {
                 if matches!(entry, Input::Vote(_)) {

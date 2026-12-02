@@ -115,3 +115,7 @@ where
         self.map.into_iter()
     }
 }
+
+#[cfg(test)]
+#[path = "evidence_tests.rs"]
+mod tests;

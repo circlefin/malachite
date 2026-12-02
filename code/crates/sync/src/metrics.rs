@@ -12,9 +12,6 @@ use malachitebft_metrics::prometheus::metrics::gauge::Gauge;
 use malachitebft_metrics::prometheus::metrics::histogram::{exponential_buckets, Histogram};
 use malachitebft_metrics::SharedRegistry;
 
-// Make prometheus_client available for the EncodeLabelSet derive macro.
-use malachitebft_metrics::prometheus as prometheus_client;
-
 use crate::{InboundFailureReason, InboundRequestId, OutboundFailureReason, OutboundRequestId};
 
 impl EncodeLabelValue for OutboundFailureReason {

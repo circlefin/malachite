@@ -29,4 +29,7 @@ pretty_assertions = { workspace = true }
 multihash = { workspace = true }
 
 [dev-dependencies]
-tempfile = { version = "3.25.0" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

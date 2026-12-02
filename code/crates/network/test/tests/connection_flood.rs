@@ -13,11 +13,12 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use arc_malachitebft_discovery_test::tcp_multiaddr_with_peer_id;
 use malachitebft_config::TransportProtocol;
 use malachitebft_metrics::SharedRegistry;
 use malachitebft_network::{
-    spawn, ChannelNames, Config, DiscoveryConfig, GossipSubConfig, Keypair, NetworkIdentity,
-    ProtocolNames, PubSubProtocol,
+    spawn, ChannelNames, Config, DiscoveryConfig, GossipSubConfig, Keypair, Multiaddr,
+    NetworkIdentity, ProtocolNames, PubSubProtocol,
 };
 use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
 
@@ -60,13 +61,10 @@ fn init_logging() {
     let _ = tracing_subscriber::fmt().with_env_filter("info").try_init();
 }
 
-fn make_config(port: u16, persistent_peers: Vec<u16>) -> Config {
+fn make_config(port: u16, persistent_peers: Vec<Multiaddr>) -> Config {
     Config {
         listen_addr: TransportProtocol::Tcp.multiaddr("127.0.0.1", port as usize),
-        persistent_peers: persistent_peers
-            .iter()
-            .map(|p| TransportProtocol::Tcp.multiaddr("127.0.0.1", *p as usize))
-            .collect(),
+        persistent_peers,
         discovery: DiscoveryConfig {
             enabled: false,
             num_inbound_peers: 3,
@@ -110,6 +108,7 @@ async fn connection_flood_attack() {
     // Target node
     let target_config = make_config(target_port, vec![]);
     let target_keypair = Keypair::generate_ed25519();
+    let target_peer_id = target_keypair.public().to_peer_id();
     let target_identity = NetworkIdentity::new("target".to_string(), target_keypair, None);
     let target_registry = SharedRegistry::global().with_moniker("flood-target");
 
@@ -119,11 +118,13 @@ async fn connection_flood_attack() {
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
+    let target_addr = tcp_multiaddr_with_peer_id(target_port as usize, target_peer_id);
+
     // Spawn many peers that all connect to the target
     let mut peer_handles = Vec::new();
     for i in 0..num_peers {
         let peer_port = base_port + 1 + i;
-        let peer_config = make_config(peer_port, vec![target_port]);
+        let peer_config = make_config(peer_port, vec![target_addr.clone()]);
         let peer_keypair = Keypair::generate_ed25519();
         let peer_identity = NetworkIdentity::new(format!("peer-{}", i), peer_keypair, None);
         let peer_registry = SharedRegistry::global().with_moniker(format!("flood-peer-{}", i));

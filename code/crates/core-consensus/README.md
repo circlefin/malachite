@@ -26,7 +26,12 @@ where
     Ctx: Context,
 {
     /// Start a new height with the given validator set.
-    StartHeight(Ctx::Height, Ctx::ValidatorSet),
+    StartHeight(
+        Ctx::Height,
+        Ctx::ValidatorSet,
+        Option<Duration>,
+        VoteExtensionPolicy,
+    ),
 
     /// Process a vote received over the network.
     Vote(SignedVote<Ctx>),
@@ -52,15 +57,6 @@ where
 
     /// We have received a commit certificate via the sync protocol.
     CommitCertificate(CommitCertificate<Ctx>),
-
-    /// Instructs consensus to restart at a given height with the given validator set.
-    ///
-    /// On this input consensus resets the Write-Ahead Log.
-    /// This operation should be used with extreme caution as it can lead to safety violations:
-    /// 1. The application must clean all state associated with the height for which commit has failed
-    /// 2. Since consensus resets its write-ahead log, the node may equivocate on proposals and votes
-    ///    for the restarted height, potentially violating protocol safety
-    RestartHeight(Ctx::Height, Ctx::ValidatorSet),
 }
 ```
 
@@ -166,8 +162,8 @@ where
     /// additional precommits collected during the finalization period, and the effect also
     /// carries the misbehavior evidence accumulated since [`Effect::Decide`] was emitted.
     ///
-    /// In response, the application must feed [`Input::StartHeight`] to advance to the
-    /// next height (or to restart the current one).
+    /// In response, the application must feed [`Input::StartHeight`] for the next height
+    /// once it has committed the decided value. If it cannot commit the value, it should halt.
     ///
     /// Resume with: [`resume::Continue`]
     Finalize(

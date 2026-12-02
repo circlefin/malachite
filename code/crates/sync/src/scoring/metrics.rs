@@ -8,8 +8,6 @@ use malachitebft_metrics::prometheus::metrics::histogram::{linear_buckets, Histo
 use malachitebft_metrics::Registry;
 use malachitebft_peer::PeerId;
 
-use malachitebft_metrics::prometheus as prometheus_client;
-
 use super::Score;
 
 /// This wrapper allows us to derive `AsLabelValue` for `PeerId` without

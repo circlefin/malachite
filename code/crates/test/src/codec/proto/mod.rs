@@ -340,7 +340,8 @@ impl Codec<sync::Status<TestContext>> for ProtobufCodec {
             .ok_or_else(|| ProtoError::missing_field::<proto::Status>("peer_id"))?;
 
         Ok(sync::Status {
-            peer_id: PeerId::from_bytes(proto_peer_id.id.as_ref()).unwrap(),
+            peer_id: PeerId::from_bytes(proto_peer_id.id.as_ref())
+                .map_err(|e| ProtoError::Other(format!("Invalid peer_id: {e}")))?,
             tip_height: Height::new(proto.height),
             history_min_height: Height::new(proto.earliest_height),
         })
@@ -697,6 +698,33 @@ mod tests {
     use crate::{Address, Height, ValueId};
     use malachitebft_core_types::{NilOrVal, PolkaSignature, Round, RoundSignature, VoteType};
     use malachitebft_signing_ed25519::Signature;
+    use malachitebft_sync as sync;
+    use prost::Message;
+
+    #[test]
+    fn status_decode_rejects_invalid_peer_id() {
+        let proto = proto::Status {
+            peer_id: Some(proto::PeerId {
+                id: Bytes::from_static(&[0xff, 0x00]),
+            }),
+            height: 1,
+            earliest_height: 0,
+        };
+
+        let decoded: Result<sync::Status<crate::TestContext>, _> =
+            ProtobufCodec.decode(Bytes::from(proto.encode_to_vec()));
+        let err = decoded.expect_err("invalid peer id is rejected");
+
+        match err {
+            ProtoError::Other(message) => {
+                assert!(
+                    message.starts_with("Invalid peer_id:"),
+                    "unexpected error: {message}"
+                );
+            }
+            other => panic!("expected ProtoError::Other, got {other:?}"),
+        }
+    }
 
     #[test]
     fn test_polka_certificate_encode_decode() {

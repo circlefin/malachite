@@ -137,6 +137,10 @@ where
         // Remove signed peer record (no longer connected, record may be stale)
         self.signed_peer_records.remove(&peer_id);
 
+        // The proof is tied to the connection, so it has to be presented again on
+        // reconnection before the peer counts as a verified validator.
+        self.clear_verified_validator(&peer_id);
+
         // Clear rate limiter state for this peer
         self.rate_limiter.remove_peer(&peer_id);
 

@@ -17,19 +17,21 @@
 //!
 //! ## Sending Proof
 //!
-//! The proof is set once at startup and sent on the first connection to a peer:
+//! The proof is set once at startup and sent on every new connection to a peer:
 //!
 //! ```text
 //! Startup:
 //!   └─► behaviour.set_proof(proof_bytes)  — once
 //!
-//! ConnectionEstablished (other_established == 0):
-//!   └─► inner.send_request(peer, proof_bytes)
+//! ConnectionEstablished (every new connection):
+//!   └─► send_request once per established connection
+//!       (request_response picks a connection with request_id % n)
 //! ```
 //!
-//! `ProofSent` marks local send completion, not confirmed remote delivery. There
-//! is no same-session retry; the proof is sent again in the next session, after
-//! the last connection closes and the peer reconnects.
+//! `ProofSent` marks local send completion, not confirmed remote delivery.
+//! Each side counts its own connections, so a later connection is how a
+//! restarted peer gets the proof again. A receiver that already accepted a
+//! proof this session ignores the extra copy.
 //!
 //! The proof is a static binding of (public_key, peer_id) and does not change
 //! with validator set membership. Whether the receiver classifies us as a
@@ -54,6 +56,8 @@
 //!
 //! ### 2. `network/lib.rs` (Network Layer - Event Handling)
 //! - Forwards proof to engine (anti-spam already handled by behaviour)
+//! - **Admission**: under `persistent_peers_only`, a proof from a peer that is not
+//!   admitted is dropped
 //!
 //! ### 3. `engine/network.rs` (Engine Layer - Decoding)
 //! - **Decode**: Proof bytes must decode as valid `ValidatorProof` → logged and ignored if not
@@ -69,8 +73,7 @@
 //! ## Failure Handling
 //!
 //! **Send failures** (`ProofSendFailed`):
-//! - Forwarded to swarm; the proof is sent again when a new session starts,
-//!   that is, on the first connection after all connections to the peer close
+//! - Forwarded to swarm; a new connection sends the proof again
 //!
 //! **Malformed requests**:
 //! - A framing error, oversized message, truncated payload, or read timeout is
@@ -78,8 +81,8 @@
 //!   which the behaviour turns into `CloseConnection` → DISCONNECT
 //!
 //! **Anti-spam** (behaviour level):
-//! - A second proof from a peer this session is ignored, so a sender that sends
-//!   more than one copy keeps its connections
+//! - A second proof from a peer this session is ignored (the sender re-sends
+//!   on every new connection)
 //! - Tracked via `proofs_received`, cleared when the last connection closes
 //!
 //! **Decode failures** (application codec):

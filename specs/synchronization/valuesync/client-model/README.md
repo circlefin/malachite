@@ -80,11 +80,10 @@ Expected results:
 | `invBudgetRespected` | tracked requests awaiting a response never exceed `parallel_requests` | holds |
 
 `invBudgetRespected` bounds the requests ValueSync tracks, not the requests live on the wire. The
-engine keeps its own map of transport requests, and two paths drop a tracked entry without ending
-its transport request: a height restart clears `pending_requests` while the engine clears only its
-value queue, and pruning drops an entry once consensus passes its range. Each orphan ends on its
-own response or timeout, so the excess is a window, not a leak. The model has no transport map and
-omits the restart path, so it cannot see either.
+engine keeps its own map of transport requests, and pruning drops a tracked entry once consensus
+passes its range without ending its transport request. Each orphan ends on its own response or
+timeout, so the excess is a window, not a leak. The model has no transport map, so it cannot see
+this.
 
 If an invariant is ever violated (e.g. while iterating on the model), capture the counterexample
 trace with `--mbt --out-itf`:

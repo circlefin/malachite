@@ -115,6 +115,7 @@ fn invalid_commit_certificate_signed_voting_power_overflow() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -310,6 +311,7 @@ fn commit_certificate_signature_replay_across_heights() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -361,6 +363,7 @@ fn commit_certificate_signature_replay_across_rounds() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -411,6 +414,7 @@ fn commit_certificate_signature_replay_across_values() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -459,6 +463,7 @@ fn commit_certificate_validator_set_mismatch() {
                 validators_a[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 

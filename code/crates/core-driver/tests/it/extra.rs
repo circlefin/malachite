@@ -1,5 +1,5 @@
 use futures::executor::block_on;
-use malachitebft_core_state_machine::state::State;
+use malachitebft_core_state_machine::state::{State, Step};
 use malachitebft_core_types::{
     CommitCertificate, Context, NilOrVal, Round, RoundCertificateType, ThresholdParams, Validity,
     VoteType,
@@ -10,8 +10,6 @@ use malachitebft_test::utils::validators::{make_validators, make_validators_seed
 use malachitebft_test::{Ed25519Signer, Height, Proposal, TestContext, ValidatorSet, Value};
 
 use arc_malachitebft_core_driver::{Driver, Input, Output};
-
-use malachitebft_core_state_machine::state::Step;
 
 use crate::utils::*;
 
@@ -3689,6 +3687,201 @@ fn sync_decision_certificate_then_proposal() {
     run_steps(&mut driver, steps);
 }
 
+// A synced commit certificate for a past round must still decide the value once
+// its proposal arrives via the sync-decision path. Synced certificates are not
+// rebuilt from tallied votes, so they live in a separate map until the height
+// ends.
+#[test]
+fn sync_decision_decides_with_past_round_commit_certificate() {
+    let value_v = Value::new(9999);
+
+    let [(v1, _sk1), (v2, _sk2), (v3, sk3)] = make_validators([2, 3, 2]);
+    let (_my_sk, my_addr) = (sk3.clone(), v3.address);
+
+    let height = Height::new(1);
+    let ctx = TestContext::new();
+    let vs = ValidatorSet::new(vec![v1.clone(), v2.clone(), v3.clone()]);
+
+    let mut driver = Driver::new(ctx, height, vs, my_addr, Default::default());
+
+    let synthetic_proposal = Proposal::new(
+        height,
+        Round::new(0),
+        value_v.clone(),
+        Round::Nil,
+        v1.address,
+    );
+
+    // Start round 0 and store the commit certificate for round 0 from sync
+    // (no proposal yet, so no decision is reached).
+    driver
+        .process(new_round_input(Round::new(0), v1.address))
+        .expect("new round");
+    driver
+        .process(commit_certificate_input_at(
+            Round::new(0),
+            value_v.clone(),
+            &[v1.address, v2.address],
+        ))
+        .expect("commit certificate");
+    assert!(driver
+        .commit_certificate(Round::new(0), &value_v.id())
+        .is_some());
+
+    // Leave round 0. The certificate is now for a round we are no longer in.
+    let outputs = driver
+        .process(prevote_input_at(Round::new(1), Value::new(1), &v2.address))
+        .expect("skip to round 1");
+    assert_eq!(outputs, vec![new_round_output(Round::new(1))]);
+    driver
+        .process(new_round_input(Round::new(1), v2.address))
+        .expect("start round 1");
+    assert_eq!(driver.round(), Round::new(1));
+
+    // The proposal for the decided value arrives via the sync-decision path.
+    let outputs = driver
+        .process(Input::SyncDecision(synthetic_proposal.clone()))
+        .expect("sync decision");
+    assert_eq!(
+        outputs,
+        vec![decide_output(Round::new(1), synthetic_proposal)]
+    );
+}
+
+// A polka certificate for an earlier round that was never tallied still lets a
+// re-proposal with that pol_round fire L28 when the certificate arrives first.
+// The certificate votes land in a live tally, so `multiplex_proposal` sees the
+// previous polka and the node prevotes the proposed value.
+#[test]
+fn reproposal_prevotes_when_earlier_polka_certificate_arrives_first() {
+    let value_x = Value::new(9999);
+
+    let [(v1, _sk1), (v2, _sk2), (v3, sk3)] = make_validators([2, 3, 2]);
+    let (_my_sk, my_addr) = (sk3.clone(), v3.address);
+
+    let height = Height::new(1);
+    let ctx = TestContext::new();
+    let vs = ValidatorSet::new(vec![v1.clone(), v2.clone(), v3.clone()]);
+
+    let mut driver = Driver::new(ctx, height, vs, my_addr, Default::default());
+
+    let steps = vec![
+        TestStep {
+            desc: "Start round 0",
+            input: new_round_input(Round::new(0), v1.address),
+            expected_outputs: vec![start_propose_timer_output(Round::new(0))],
+            expected_round: Round::new(0),
+            new_state: propose_state(Round::new(0)),
+        },
+        TestStep {
+            desc: "Skip to round 1",
+            input: prevote_input_at(Round::new(1), Value::new(1), &v2.address),
+            expected_outputs: vec![new_round_output(Round::new(1))],
+            expected_round: Round::new(1),
+            new_state: new_round(Round::new(1)),
+        },
+        TestStep {
+            desc: "Start round 1",
+            input: new_round_input(Round::new(1), v2.address),
+            expected_outputs: vec![start_propose_timer_output(Round::new(1))],
+            expected_round: Round::new(1),
+            new_state: propose_state(Round::new(1)),
+        },
+        TestStep {
+            desc: "Earlier-round polka certificate for X arrives ahead of the re-proposal",
+            input: polka_certificate_input_at(
+                Round::new(0),
+                value_x.clone(),
+                &[v1.address, v2.address],
+            ),
+            expected_outputs: vec![],
+            expected_round: Round::new(1),
+            new_state: propose_state(Round::new(1)),
+        },
+        TestStep {
+            desc: "Re-proposal of X with pol_round 0, prevote X via L28",
+            input: proposal_input(
+                Round::new(1),
+                value_x.clone(),
+                Round::new(0),
+                Validity::Valid,
+                v2.address,
+            ),
+            expected_outputs: vec![prevote_output(Round::new(1), value_x, &my_addr)],
+            expected_round: Round::new(1),
+            new_state: prevote_state(Round::new(1)),
+        },
+    ];
+
+    run_steps(&mut driver, steps);
+}
+
+// Same re-proposal path, but the proposal arrives before the earlier-round
+// polka certificate. Once the certificate tallies, L28 must still fire.
+#[test]
+fn reproposal_prevotes_when_earlier_polka_certificate_arrives_second() {
+    let value_x = Value::new(9999);
+
+    let [(v1, _sk1), (v2, _sk2), (v3, sk3)] = make_validators([2, 3, 2]);
+    let (_my_sk, my_addr) = (sk3.clone(), v3.address);
+
+    let height = Height::new(1);
+    let ctx = TestContext::new();
+    let vs = ValidatorSet::new(vec![v1.clone(), v2.clone(), v3.clone()]);
+
+    let mut driver = Driver::new(ctx, height, vs, my_addr, Default::default());
+
+    let steps = vec![
+        TestStep {
+            desc: "Start round 0",
+            input: new_round_input(Round::new(0), v1.address),
+            expected_outputs: vec![start_propose_timer_output(Round::new(0))],
+            expected_round: Round::new(0),
+            new_state: propose_state(Round::new(0)),
+        },
+        TestStep {
+            desc: "Skip to round 1",
+            input: prevote_input_at(Round::new(1), Value::new(1), &v2.address),
+            expected_outputs: vec![new_round_output(Round::new(1))],
+            expected_round: Round::new(1),
+            new_state: new_round(Round::new(1)),
+        },
+        TestStep {
+            desc: "Start round 1",
+            input: new_round_input(Round::new(1), v2.address),
+            expected_outputs: vec![start_propose_timer_output(Round::new(1))],
+            expected_round: Round::new(1),
+            new_state: propose_state(Round::new(1)),
+        },
+        TestStep {
+            desc: "Re-proposal of X with pol_round 0 arrives before the certificate; wait",
+            input: proposal_input(
+                Round::new(1),
+                value_x.clone(),
+                Round::new(0),
+                Validity::Valid,
+                v2.address,
+            ),
+            expected_outputs: vec![],
+            expected_round: Round::new(1),
+            new_state: propose_state(Round::new(1)),
+        },
+        TestStep {
+            desc: "Earlier-round polka certificate for X completes L28, prevote X",
+            input: polka_certificate_input_at(
+                Round::new(0),
+                value_x.clone(),
+                &[v1.address, v2.address],
+            ),
+            expected_outputs: vec![prevote_output(Round::new(1), value_x, &my_addr)],
+            expected_round: Round::new(1),
+            new_state: prevote_state(Round::new(1)),
+        },
+    ];
+
+    run_steps(&mut driver, steps);
+}
+
 // Replaces the old driver_step_change_mux_with_proposal_and_commit_quorum.
 // When a node has SkipVote(r) and (r, PrecommitValue(v)) possible events at the same time,
 // the latter must have precedence: we decide as soon as possible, without starting rounds.
@@ -4246,21 +4439,24 @@ fn commit_certificate_from_driver_verifies_after_reapplied_votes_from_round_cert
         NilOrVal::Val(value_id),
         validators[0].address,
     )))
-    .unwrap();
+    .unwrap()
+    .expect("test signer never refuses");
     let precommit_v2 = block_on(signers[1].sign_vote(ctx.new_precommit(
         height,
         round,
         NilOrVal::Val(value_id),
         validators[1].address,
     )))
-    .unwrap();
+    .unwrap()
+    .expect("test signer never refuses");
     let precommit_v3 = block_on(signers[2].sign_vote(ctx.new_precommit(
         height,
         round,
         NilOrVal::Val(value_id),
         validators[2].address,
     )))
-    .unwrap();
+    .unwrap()
+    .expect("test signer never refuses");
 
     let proposal = Proposal::new(
         height,
@@ -4902,8 +5098,6 @@ fn check_driver_initial_state(driver: &Driver<TestContext>, height: Height) {
     assert_eq!(driver.proposer_address(), None);
     assert_eq!(driver.proposals().all_rounds().len(), 0);
     assert_eq!(driver.votes().rounds(), 0);
-    assert_eq!(driver.commit_certificates().len(), 0);
-    assert_eq!(driver.polka_certificates().len(), 0);
     assert_eq!(driver.pending_inputs().len(), 0);
     assert_eq!(driver.last_prevote(), None);
     assert_eq!(driver.last_precommit(), None);

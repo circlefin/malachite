@@ -321,6 +321,7 @@ fn invalid_round_certificate_signed_voting_power_overflow() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -350,6 +351,7 @@ fn invalid_round_certificate_signed_voting_power_overflow() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -584,6 +586,7 @@ fn round_skip_certificate_signature_replay_across_heights() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -640,6 +643,7 @@ fn round_precommit_certificate_signature_replay_across_heights() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -698,6 +702,7 @@ fn round_skip_certificate_signature_replay_across_rounds() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -754,6 +759,7 @@ fn round_precommit_certificate_signature_replay_across_rounds() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -814,6 +820,7 @@ fn round_skip_certificate_signature_replay_across_values() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -870,6 +877,7 @@ fn round_precommit_certificate_signature_replay_across_values() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -928,6 +936,7 @@ fn round_precommit_certificate_cross_type_replay_from_prevote() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -987,6 +996,7 @@ fn round_skip_certificate_cross_type_replay_flipped_vote_type() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -1040,6 +1050,7 @@ fn round_skip_certificate_validator_set_mismatch() {
                 validators_a[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -1075,6 +1086,7 @@ fn round_precommit_certificate_validator_set_mismatch() {
                 validators_a[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 

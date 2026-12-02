@@ -30,6 +30,29 @@ impl<Value> ValuesWeights<Value> {
         *entry
     }
 
+    /// Subtract weight from the value and return the remaining weight.
+    ///
+    /// The value is removed once its weight reaches zero. Subtracting from a
+    /// value with no tallied weight is not expected in normal operation; a
+    /// debug assertion guards against it and the call returns 0 otherwise.
+    pub fn sub(&mut self, value: &Value, weight: Weight) -> Weight
+    where
+        Value: Ord,
+    {
+        let Some(entry) = self.value_weights.get_mut(value) else {
+            debug_assert!(false, "sub called on a value with no tallied weight");
+            return 0;
+        };
+        *entry = entry
+            .checked_sub(weight)
+            .expect("attempt to subtract with overflow");
+        let remaining = *entry;
+        if remaining == 0 {
+            self.value_weights.remove(value);
+        }
+        remaining
+    }
+
     /// Return the weight of the value, or 0 if it is not present.
     pub fn get(&self, value: &Value) -> Weight
     where

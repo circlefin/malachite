@@ -130,3 +130,7 @@ impl<Ctx: Context> fmt::Debug for Amnesia<Ctx> {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+#[path = "amnesia_tests.rs"]
+mod tests;

@@ -9,9 +9,9 @@ use malachitebft_core_state_machine::state::{RoundValue, State as RoundState, St
 use malachitebft_core_state_machine::state_machine::Info;
 use malachitebft_core_types::{
     Context, EnterRoundCertificate, ExtendedCommitCertificate, NilOrVal, PolkaCertificate,
-    PolkaSignature, Proposal, Round, RoundCertificate, RoundCertificateType, RoundSignature,
-    SignedProposal, SignedVote, Threshold, Timeout, TimeoutKind, Validator, ValidatorSet, Validity,
-    Value, ValueId, Vote, VoteType,
+    Proposal, Round, RoundCertificate, RoundCertificateType, RoundSignature, SignedProposal,
+    SignedVote, Threshold, Timeout, TimeoutKind, Validator, ValidatorSet, Validity, Value, ValueId,
+    Vote, VoteType,
 };
 use malachitebft_core_votekeeper::keeper::Output as VKOutput;
 use malachitebft_core_votekeeper::keeper::VoteKeeper;
@@ -48,14 +48,6 @@ where
 
     /// The vote keeper.
     pub(crate) vote_keeper: VoteKeeper<Ctx>,
-
-    /// The extended commit certificates, bundling per-validator precommit
-    /// signatures with their vote extensions (iff required) for each decided value
-    /// observed at this height.
-    pub(crate) commit_certificates: Vec<ExtendedCommitCertificate<Ctx>>,
-
-    /// The polka certificates
-    pub(crate) polka_certificates: Vec<PolkaCertificate<Ctx>>,
 
     /// The state of the round state machine.
     pub(crate) round_state: RoundState<Ctx>,
@@ -100,8 +92,6 @@ where
             round_state,
             proposer: None,
             pending_inputs: vec![],
-            commit_certificates: vec![],
-            polka_certificates: vec![],
             last_prevote: None,
             last_precommit: None,
             round_certificate: None,
@@ -126,10 +116,6 @@ where
         // Reset the proposal keeper
         let proposal_keeper = ProposalKeeper::new();
         self.proposal_keeper = proposal_keeper;
-
-        // Reset certificates
-        self.commit_certificates = vec![];
-        self.polka_certificates = vec![];
 
         // Reset additional internal state
         self.pending_inputs = vec![];
@@ -275,30 +261,16 @@ where
         round: Round,
         value_id: &ValueId<Ctx>,
     ) -> Option<&ExtendedCommitCertificate<Ctx>> {
-        self.commit_certificates
-            .iter()
-            .find(|c| &c.value_id == value_id && c.round == round && c.height == self.height())
+        self.vote_keeper.commit_certificate(round, value_id)
     }
 
-    /// Return the extended commit certificates, if any.
-    pub fn commit_certificates(&self) -> &[ExtendedCommitCertificate<Ctx>] {
-        self.commit_certificates.as_ref()
-    }
-
-    /// Get the polka certificates at the current height for the specified round and value, if it exists
+    /// Get the polka certificate at the current height for the specified round and value, if it exists
     pub fn polka_certificate(
         &self,
         round: Round,
         value_id: &ValueId<Ctx>,
     ) -> Option<&PolkaCertificate<Ctx>> {
-        self.polka_certificates
-            .iter()
-            .find(|c| &c.value_id == value_id && c.round == round && c.height == self.height())
-    }
-
-    /// Return the polka certificates, if any.
-    pub fn polka_certificates(&self) -> &[PolkaCertificate<Ctx>] {
-        self.polka_certificates.as_ref()
+        self.vote_keeper.polka_certificate(round, value_id)
     }
 
     /// Return all pending inputs, as pairs (round, round input).
@@ -580,7 +552,6 @@ where
         }
 
         let vote_round = vote.round();
-        let vote_value = vote.value().clone();
         let this_round = self.round();
 
         let Some(output) = self.vote_keeper.apply_vote(vote, this_round) else {
@@ -588,7 +559,6 @@ where
         };
 
         match &output {
-            VKOutput::PolkaValue(val) => self.store_polka_certificate(vote_round, val),
             // Only store PrecommitAny certificates for the current round:
             // - Lower round PrecommitAny is ignored
             // - Higher round PrecommitAny cannot occur because receiving 2f+1
@@ -599,18 +569,6 @@ where
             }
             VKOutput::SkipRound(round) => {
                 self.store_skip_round_certificate(*round);
-                // For future rounds, SkipRound may have taken priority over PolkaValue.
-                // In this case, store the associated polka certificate so it is available
-                // for the liveness protocol in the case a Precommit message is published.
-                if let NilOrVal::Val(value_id) = &vote_value {
-                    if self.vote_keeper.is_threshold_met(
-                        &vote_round,
-                        VoteType::Prevote,
-                        Threshold::Value(value_id.clone()),
-                    ) {
-                        self.store_polka_certificate(vote_round, value_id);
-                    }
-                }
             }
             // For future rounds, PrecommitValue may have taken priority over SkipRound
             // in the vote keeper. Store the skip round certificate here so it's available
@@ -628,39 +586,6 @@ where
         }
 
         self.apply_input(input_round, round_input)
-    }
-
-    fn store_polka_certificate(&mut self, vote_round: Round, value_id: &ValueId<Ctx>) {
-        let Some(per_round) = self.vote_keeper.per_round(vote_round) else {
-            return;
-        };
-
-        self.polka_certificates.push(PolkaCertificate {
-            height: self.height(),
-            round: vote_round,
-            value_id: value_id.clone(),
-            polka_signatures: per_round
-                .received_votes()
-                .iter()
-                .filter(|v| {
-                    v.vote_type() == VoteType::Prevote
-                        && v.value().as_ref() == NilOrVal::Val(value_id)
-                })
-                .map(|v| PolkaSignature::new(v.validator_address().clone(), v.signature.clone()))
-                .collect(),
-        })
-    }
-
-    /// Prunes all polka certificates and votes from rounds less than `min_round`.
-    pub fn prune_votes_and_certificates(&mut self, min_round: Round) {
-        self.prune_polka_certificates(min_round);
-        self.vote_keeper.prune_votes(min_round);
-    }
-
-    /// Prunes all polka certificates from rounds less than `min_round`.
-    fn prune_polka_certificates(&mut self, min_round: Round) {
-        self.polka_certificates
-            .retain(|cert| cert.round >= min_round);
     }
 
     fn store_precommit_any_round_certificate(&mut self, vote_round: Round) {
@@ -767,11 +692,7 @@ where
         }
 
         // Otherwise, try a stored commit certificate for this round
-        if let Some(cert) = self
-            .commit_certificates
-            .iter()
-            .find(|c| c.round == round && c.height == self.height())
-        {
+        if let Some(cert) = self.vote_keeper.commit_certificate_for_round(round) {
             let commit_certificate = cert.trim_vote_extensions();
             self.round_certificate = Some(EnterRoundCertificate::from_commit_certificate(
                 &commit_certificate,
@@ -912,3 +833,7 @@ where
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "driver_tests.rs"]
+mod driver_tests;

@@ -155,6 +155,12 @@ impl discovery::DiscoveryClient for Behaviour {
             .kbuckets()
     }
 
+    fn peer_score(&self, peer: &PeerId) -> Option<f64> {
+        self.gossipsub
+            .as_ref()
+            .and_then(|gossipsub| gossipsub.peer_score(peer))
+    }
+
     fn send_request(&mut self, peer_id: &PeerId, req: discovery::Request) -> OutboundRequestId {
         self.discovery
             .as_mut()
@@ -196,6 +202,7 @@ fn gossipsub_config(
 
     builder
         .max_transmit_size(max_transmit_size)
+        .max_control_message_size(max_transmit_size)
         .opportunistic_graft_ticks(peer_scoring::OPPORTUNISTIC_GRAFT_TICKS)
         .opportunistic_graft_peers(peer_scoring::OPPORTUNISTIC_GRAFT_PEERS)
         .heartbeat_interval(Duration::from_secs(1))
@@ -325,9 +332,9 @@ impl Behaviour {
             || config.enable_sync;
         let broadcast = enable_broadcast.then(|| {
             broadcast::Behaviour::new_with_metrics(
-                broadcast::Config {
-                    max_buf_size: config.pubsub_max_size,
-                },
+                broadcast::Config::default()
+                    .max_message_size(config.pubsub_max_size)
+                    .legacy_protocol(true),
                 registry.sub_registry_with_prefix("broadcast"),
             )
         });
@@ -467,6 +474,28 @@ mod tests {
                 payload_size,
                 global: signed_size - 1,
             })
+        );
+    }
+
+    #[test]
+    fn gossipsub_config_accepts_control_messages_with_the_most_ids_a_peer_sends() {
+        let config = gossipsub_config(
+            GossipSubConfig::default(),
+            &Keypair::generate_ed25519(),
+            &ChannelNames::default(),
+            4 * 1024 * 1024,
+            PubSubMaxSizePerTopic::default(),
+        )
+        .expect("valid GossipSub configuration");
+
+        // Each message ID is encoded as a 1-byte tag, a 1-byte length and the 8-byte hash.
+        let encoded_id_size = 2 + size_of::<u64>();
+        let ids_size = config.max_control_messages_sent() * encoded_id_size;
+
+        assert!(
+            ids_size < config.max_control_message_size(),
+            "{ids_size} bytes of message IDs exceed the control message limit of {}",
+            config.max_control_message_size()
         );
     }
 

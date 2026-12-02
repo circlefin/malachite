@@ -6,6 +6,9 @@ mod prelude;
 mod input;
 pub use input::Input;
 
+mod admission;
+pub use admission::ValueAdmission;
+
 mod state;
 pub use state::{ProposalPersistence, State};
 

@@ -29,4 +29,5 @@ thiserror = { workspace = true, default-features = false }
 serde = { workspace = true, default-features = false, features = ["derive"], optional = true }
 
 [dev-dependencies]
+arbtest = { workspace = true }
 rand = { workspace = true }

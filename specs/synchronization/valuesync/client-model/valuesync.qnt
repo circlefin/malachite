@@ -664,8 +664,7 @@ module vsBig {
 //   - on_peer_disconnected re-requests ALL of a gone peer's in-flight ranges; the model does
 //     this ATOMICALLY (peerDisconnect folds the retry primitive over every affected range in one
 //     action) but reroutes them to a single replacement peer rather than one-per-range.
-//   - Consensus-reported PeerFault/LocalTransientError on ALREADY-buffered values, and the
-//     StartedHeight(Restart) path (clears pending, resets sync_height).
+//   - Consensus-reported PeerFault/LocalTransientError on ALREADY-buffered values.
 //   - TWO REQUESTS HOLDING A VALUE FOR THE SAME HEIGHT. `buffered` is a set of heights, so a
 //     height has one value and one owner, and the request that served a value is always the one
 //     covering its height. The implementation can hold both: a retry buffers its own copy while
@@ -675,8 +674,8 @@ module vsBig {
 //     through consensus and the host verdict to make that distinction; this model cannot express
 //     the states where it matters, so it neither exhibits the confusion nor demonstrates the fix.
 //   - The engine's transport-request map (`state.inflight` in engine/src/sync.rs). `pending` here
-//     stands for what ValueSync tracks, and the two can diverge: a restart clears
-//     `pending_requests` and pruning drops entries, neither of which ends the transport request.
+//     stands for what ValueSync tracks, and the two can diverge: pruning drops entries without
+//     ending the transport request.
 //     `invBudgetRespected` therefore bounds tracked requests, not live wire requests.
 //   - Multi-node consistency/agreement: this is a single-client model; values are canonical.
 //   - Liveness as a temporal property; catch-up is checked only as a reachability witness

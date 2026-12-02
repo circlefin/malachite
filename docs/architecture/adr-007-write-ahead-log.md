@@ -6,6 +6,7 @@
 * 2026-02-02: Version submitted for revision
 * 2026-02-04: Reviewed and published version
 * 2026-09-09: Cross-checking re-derived votes and proposals against the WAL
+* 2026-09-11: Aligned the certificate persistence rules with the WAL codec
 
 ## Context
 
@@ -407,13 +408,14 @@ the logic interacting with the WAL was naturally implemented at this layer.
 
 ### Inputs
 
-A new `WalEntry` type defines the consensus inputs that are persisted to the WAL:
+A `WalEntry` type defines the consensus inputs that are persisted to the WAL:
 
 ```rust
 pub enum WalEntry<Ctx: Context> {
-    ConsensusMsg(SignedConsensusMsg<Ctx>), 
+    ConsensusMsg(SignedConsensusMsg<Ctx>),
     ProposedValue(ProposedValue<Ctx>),
     Timeout(Timeout),
+    PolkaCertificate(PolkaCertificate<Ctx>),
 }
 ```
 
@@ -421,17 +423,31 @@ When compared to the [malachitebft-core-consensus][consensus-crate] crate's
 `Input` type, notice:
 
 - `Vote` and `Proposal` inputs were merged into `WalEntry::ConsensusMsg`
-- `Propose` and `ProposedValue` inputs were merged into `WalEntry::ProposedValue`
+- `ProposedValue` is mapped to `WalEntry::ProposedValue`, without its
+  `ValueOrigin`, as replay always re-emerges from local storage; the `Propose`
+  input is not persisted, being converted to a `ProposedValue` downstream
 - `TimeoutElapsed` is directly mapped to `WalEntry::Timeout`
+- `PolkaCertificate` is directly mapped to `WalEntry::PolkaCertificate`
+
+The implementation encodes an entry as a one-byte variant tag followed by its
+payload, rather than as a Rust enum: a length prefix and the codec-encoded bytes
+for `ConsensusMsg`, `ProposedValue` and `PolkaCertificate`, and a fixed-width
+custom format for `Timeout`.
+Any input outside this set is rejected rather than silently dropped, as the WAL
+contract forbids partial writes.
 
 So, all the [list of inputs](#inputs) that must be persisted were contemplated.
-There are, however, important exceptions: some inputs produced by the
-synchronization protocol (`SyncValueResponse`, which includes a `CommitCertificate`)
-and by the liveness protocol (`PolkaCertificate` and `RoundCertificate`) are
-not persisted.
-They are all **Certificate**s, namely types that aggregate multiple `Vote` inputs.
-By not persisting those inputs - namely, the `Vote` inputs not already persisted -
-recovering processes may behave inconsistently (see [issue #1445][issue-certs]).
+The inputs carrying a **Certificate**, namely a type that aggregates multiple
+`Vote` inputs, each reach the WAL by their own route.
+The `PolkaCertificate` input produced by the liveness protocol is persisted as a
+whole.
+The `RoundCertificate` input, also produced by the liveness protocol, is
+dissolved into its individual votes, each persisted as a `Vote` input: replaying
+them re-reaches the same threshold, from which the certificate is rebuilt.
+The exception is the `SyncValueResponse` input produced by the synchronization
+protocol: neither it nor the `CommitCertificate` it carries is persisted, so the
+`Vote` inputs it aggregates are not persisted either and recovering processes may
+behave inconsistently (see [issue #1445][issue-certs]).
 
 To conclude the list of `Input`s, `StartHeight` is not persisted to the WAL but
 this input leads to either:
@@ -449,8 +465,8 @@ height number, write it to the WAL header, and truncates the WAL.
 It is invoked whenever `StartHeight` input is received from the application
 for the first time for a height.
 
-> It is also used in the case of the `RestartHeight` input, an _unsafe command_
-> that instructs Malachite to _ignore_ the WAL's contents.
+> Once consensus has started, a `StartHeight` input for a height other than the
+> next one stops consensus instead of resetting the WAL.
 
 Note that all entries in the WAL must belong to the height the WAL is
 configured for, written as part of its header.
@@ -536,7 +552,8 @@ when an input produces outputs or relevant state transitions, a blocking
 Synchronous writes, using the `wal_flush` consensus engine method, are performed:
 
 1. When a new round of consensus is started, via the `StartRound` effect;
-2. When a consensus message is broadcast, via the `PublishConsensusMsg` effect;
+2. When a consensus or liveness message is broadcast, via the
+   `PublishConsensusMsg` and `PublishLivenessMsg` effects;
 3. When a value is finalized by the consensus, via the `Decide` effect.
 
 Notice that synchronous writes are performed whenever the effect is

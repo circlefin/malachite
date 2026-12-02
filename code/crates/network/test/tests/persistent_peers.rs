@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use arc_malachitebft_discovery_test::quic_multiaddr_with_peer_id;
 use malachitebft_config::TransportProtocol;
 use malachitebft_network::{
     spawn, Config, DiscoveryConfig, Event, Keypair, NetworkIdentity, PeerIdExt,
@@ -40,6 +41,7 @@ async fn test_add_and_remove_persistent_peer() {
 
     let keypair1 = Keypair::generate_ed25519();
     let keypair2 = Keypair::generate_ed25519();
+    let node2_peer_id = keypair2.public().to_peer_id();
     let base_port = 31000;
 
     let handle1 = spawn(
@@ -67,9 +69,10 @@ async fn test_add_and_remove_persistent_peer() {
     .unwrap();
 
     sleep(Duration::from_millis(500)).await;
-
-    let node2_addr = TransportProtocol::Quic.multiaddr("127.0.0.1", base_port + 1);
-    let non_existent_addr = TransportProtocol::Quic.multiaddr("127.0.0.1", base_port + 100);
+    let node2_addr = quic_multiaddr_with_peer_id("127.0.0.1", base_port + 1, node2_peer_id);
+    let non_existent_peer_id = Keypair::generate_ed25519().public().to_peer_id();
+    let non_existent_addr =
+        quic_multiaddr_with_peer_id("127.0.0.1", base_port + 100, non_existent_peer_id);
 
     // Remove non-existent peer returns NotFound
     let result = handle1
@@ -114,6 +117,7 @@ async fn test_persistent_peer_establishes_connection() {
 
     let keypair1 = Keypair::generate_ed25519();
     let keypair2 = Keypair::generate_ed25519();
+    let node2_peer_id = keypair2.public().to_peer_id();
     let base_port = 32000;
 
     let mut handle1 = spawn(
@@ -143,7 +147,7 @@ async fn test_persistent_peer_establishes_connection() {
     sleep(Duration::from_millis(500)).await;
 
     // Add peer and verify connection is established
-    let node2_addr = TransportProtocol::Quic.multiaddr("127.0.0.1", base_port + 1);
+    let node2_addr = quic_multiaddr_with_peer_id("127.0.0.1", base_port + 1, node2_peer_id);
     let result = handle1.add_persistent_peer(node2_addr).await.unwrap();
     assert_eq!(result, Ok(()));
 
@@ -191,7 +195,9 @@ async fn test_remove_peer_during_dial() {
 
     // Add a persistent peer to a non-existent/unreachable address
     // This will start a dial attempt that will fail
-    let unreachable_addr = TransportProtocol::Quic.multiaddr("127.0.0.1", base_port + 50);
+    let unreachable_peer_id = Keypair::generate_ed25519().public().to_peer_id();
+    let unreachable_addr =
+        quic_multiaddr_with_peer_id("127.0.0.1", base_port + 50, unreachable_peer_id);
     let result = handle1
         .add_persistent_peer(unreachable_addr.clone())
         .await
@@ -217,179 +223,6 @@ async fn test_remove_peer_during_dial() {
     handle1.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn remove_address_only_persistent_peer_before_first_connection() {
-    init_logging();
-
-    let keypair1 = Keypair::generate_ed25519();
-    let node2_addr = TransportProtocol::Quic.multiaddr("127.0.0.1", 33501);
-
-    let mut config1 = make_config(33500);
-    config1.persistent_peers = vec![node2_addr.clone()];
-
-    let handle1 = spawn(
-        NetworkIdentity::new(
-            "node-1".to_string(),
-            keypair1,
-            Some("test-address-1".to_string()),
-        ),
-        config1,
-        malachitebft_metrics::SharedRegistry::global()
-            .with_moniker("node-1-remove-before-connect".to_string()),
-    )
-    .await
-    .unwrap();
-
-    let dump = handle1.dump_state().await.unwrap();
-    assert!(dump.persistent_peer_ids.is_empty());
-    assert!(dump.persistent_peer_addrs.contains(&node2_addr));
-
-    let result = handle1
-        .remove_persistent_peer(node2_addr.clone())
-        .await
-        .unwrap();
-    assert_eq!(result, Ok(()));
-
-    let dump = handle1.dump_state().await.unwrap();
-    assert!(dump.persistent_peer_ids.is_empty());
-    assert!(!dump.persistent_peer_addrs.contains(&node2_addr));
-
-    handle1.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn remove_address_only_persistent_peer_after_disconnect_clears_peer_id_on_reconnect() {
-    init_logging();
-
-    let keypair1 = Keypair::generate_ed25519();
-    let keypair2 = Keypair::generate_ed25519();
-    let base_port = 33510;
-
-    let node1_peer_id = keypair1.public().to_peer_id();
-    let node1_addr: malachitebft_network::Multiaddr =
-        format!("/ip4/127.0.0.1/udp/{base_port}/quic-v1/p2p/{node1_peer_id}")
-            .parse()
-            .unwrap();
-    let node2_peer_id = keypair2.public().to_peer_id();
-    let node2_addr = TransportProtocol::Quic.multiaddr("127.0.0.1", base_port + 1);
-
-    let mut config1 = make_config(base_port);
-    config1.persistent_peers = vec![node2_addr.clone()];
-    let config2 = make_config(base_port + 1);
-    let mut reconnect_config = make_config(base_port + 2);
-    reconnect_config.persistent_peers = vec![node1_addr];
-
-    let mut handle1 = spawn(
-        NetworkIdentity::new(
-            "node-1".to_string(),
-            keypair1,
-            Some("test-address-1".to_string()),
-        ),
-        config1,
-        malachitebft_metrics::SharedRegistry::global()
-            .with_moniker("node-1-remove-after-disconnect".to_string()),
-    )
-    .await
-    .unwrap();
-
-    let handle2 = spawn(
-        NetworkIdentity::new(
-            "node-2".to_string(),
-            keypair2.clone(),
-            Some("test-address-2".to_string()),
-        ),
-        config2.clone(),
-        malachitebft_metrics::SharedRegistry::global()
-            .with_moniker("node-2-remove-after-disconnect".to_string()),
-    )
-    .await
-    .unwrap();
-
-    let mut connected = false;
-    for _ in 0..50 {
-        tokio::select! {
-            event = handle1.recv() => {
-                if matches!(event, Some(Event::PeerConnected(peer_id)) if peer_id.to_libp2p() == node2_peer_id) {
-                    connected = true;
-                    break;
-                }
-            }
-            _ = sleep(Duration::from_millis(100)) => {}
-        }
-    }
-    assert!(connected, "Persistent peer should connect");
-
-    handle2.wait_shutdown().await.unwrap();
-
-    let mut disconnected = false;
-    for _ in 0..50 {
-        tokio::select! {
-            event = handle1.recv() => {
-                if matches!(event, Some(Event::PeerDisconnected(peer_id)) if peer_id.to_libp2p() == node2_peer_id) {
-                    disconnected = true;
-                    break;
-                }
-            }
-            _ = sleep(Duration::from_millis(100)) => {}
-        }
-    }
-    assert!(disconnected, "Persistent peer should disconnect");
-
-    let result = handle1
-        .remove_persistent_peer(node2_addr.clone())
-        .await
-        .unwrap();
-    assert_eq!(result, Ok(()));
-
-    let dump = handle1.dump_state().await.unwrap();
-    assert!(!dump.persistent_peer_ids.contains(&node2_peer_id));
-    assert!(!dump.persistent_peer_addrs.contains(&node2_addr));
-
-    let handle2 = spawn(
-        NetworkIdentity::new(
-            "node-2".to_string(),
-            keypair2,
-            Some("test-address-2".to_string()),
-        ),
-        reconnect_config,
-        malachitebft_metrics::SharedRegistry::global()
-            .with_moniker("node-2-reconnect-after-removal".to_string()),
-    )
-    .await
-    .unwrap();
-
-    let mut reconnected = false;
-    for _ in 0..50 {
-        tokio::select! {
-            event = handle1.recv() => {
-                if matches!(event, Some(Event::PeerConnected(peer_id)) if peer_id.to_libp2p() == node2_peer_id) {
-                    reconnected = true;
-                    break;
-                }
-            }
-            _ = sleep(Duration::from_millis(100)) => {}
-        }
-    }
-    assert!(
-        reconnected,
-        "Removed peer should reconnect as an inbound peer"
-    );
-
-    let dump = handle1.dump_state().await.unwrap();
-    assert!(
-        !dump
-            .peers
-            .get(&node2_peer_id)
-            .expect("reconnected peer should be in peer_info")
-            .peer_type
-            .is_persistent(),
-        "Removed peer should not be classified as persistent after reconnecting"
-    );
-
-    handle1.shutdown().await.unwrap();
-    handle2.shutdown().await.unwrap();
-}
-
 /// Test removing a peer while connected in persistent_peers_only mode
 #[tokio::test]
 async fn test_remove_connected_peer_in_persistent_only_mode() {
@@ -397,6 +230,7 @@ async fn test_remove_connected_peer_in_persistent_only_mode() {
 
     let keypair1 = Keypair::generate_ed25519();
     let keypair2 = Keypair::generate_ed25519();
+    let node2_peer_id = keypair2.public().to_peer_id();
     let base_port = 34000;
 
     let mut config1 = make_config(base_port);
@@ -429,7 +263,7 @@ async fn test_remove_connected_peer_in_persistent_only_mode() {
     sleep(Duration::from_millis(500)).await;
 
     // Add peer and wait for connection
-    let node2_addr = TransportProtocol::Quic.multiaddr("127.0.0.1", base_port + 1);
+    let node2_addr = quic_multiaddr_with_peer_id("127.0.0.1", base_port + 1, node2_peer_id);
     let result = handle1
         .add_persistent_peer(node2_addr.clone())
         .await
@@ -487,6 +321,133 @@ async fn test_remove_connected_peer_in_persistent_only_mode() {
     handle2.shutdown().await.unwrap();
 }
 
+/// Removing one of several addresses for the same PeerId must leave the peer
+/// persistent (and explicit when enabled). Peer-level cleanup runs only when
+/// the last address for that ID is removed.
+#[tokio::test]
+async fn remove_one_of_two_addresses_keeps_peer_persistent() {
+    init_logging();
+
+    let keypair1 = Keypair::generate_ed25519();
+    let keypair2 = Keypair::generate_ed25519();
+    let node2_peer_id = keypair2.public().to_peer_id();
+    let base_port = 34100;
+
+    let live_addr = quic_multiaddr_with_peer_id("127.0.0.1", base_port + 1, node2_peer_id);
+    let spare_addr = quic_multiaddr_with_peer_id("127.0.0.1", base_port + 50, node2_peer_id);
+
+    let mut config1 = make_config(base_port);
+    config1.persistent_peers = vec![live_addr.clone(), spare_addr.clone()];
+    config1.gossipsub.enable_explicit_peering = true;
+
+    let mut handle1 = spawn(
+        NetworkIdentity::new(
+            "node-1".to_string(),
+            keypair1,
+            Some("test-address-1".to_string()),
+        ),
+        config1,
+        malachitebft_metrics::SharedRegistry::global()
+            .with_moniker("node-1-multi-addr-remove".to_string()),
+    )
+    .await
+    .unwrap();
+
+    let handle2 = spawn(
+        NetworkIdentity::new(
+            "node-2".to_string(),
+            keypair2,
+            Some("test-address-2".to_string()),
+        ),
+        make_config(base_port + 1),
+        malachitebft_metrics::SharedRegistry::global()
+            .with_moniker("node-2-multi-addr-remove".to_string()),
+    )
+    .await
+    .unwrap();
+
+    let mut connected = false;
+    for _ in 0..50 {
+        tokio::select! {
+            event = handle1.recv() => {
+                if matches!(event, Some(Event::PeerConnected(peer_id)) if peer_id.to_libp2p() == node2_peer_id) {
+                    connected = true;
+                    break;
+                }
+            }
+            _ = sleep(Duration::from_millis(100)) => {}
+        }
+    }
+    assert!(
+        connected,
+        "Persistent peer should connect via the live address"
+    );
+
+    let result = handle1
+        .remove_persistent_peer(spare_addr.clone())
+        .await
+        .unwrap();
+    assert_eq!(result, Ok(()));
+
+    sleep(Duration::from_millis(200)).await;
+
+    let dump = handle1.dump_state().await.unwrap();
+    assert!(
+        dump.persistent_peer_ids.contains(&node2_peer_id),
+        "PeerId must remain configured while another address exists"
+    );
+    assert!(
+        dump.persistent_peer_addrs.contains(&live_addr),
+        "Live address must remain after removing the spare"
+    );
+    assert!(
+        !dump.persistent_peer_addrs.contains(&spare_addr),
+        "Spare address must be gone after remove"
+    );
+    let peer_info = dump
+        .peers
+        .get(&node2_peer_id)
+        .expect("peer should stay connected after removing one address");
+    assert!(
+        peer_info.peer_type.is_persistent(),
+        "Peer must stay classified as persistent while an address remains"
+    );
+    assert!(
+        peer_info.is_explicit,
+        "Explicit peering must remain while the peer is still persistent"
+    );
+
+    let result = handle1
+        .remove_persistent_peer(live_addr.clone())
+        .await
+        .unwrap();
+    assert_eq!(result, Ok(()));
+
+    let mut disconnected = false;
+    for _ in 0..50 {
+        tokio::select! {
+            event = handle1.recv() => {
+                if matches!(event, Some(Event::PeerDisconnected(peer_id)) if peer_id.to_libp2p() == node2_peer_id) {
+                    disconnected = true;
+                    break;
+                }
+            }
+            _ = sleep(Duration::from_millis(100)) => {}
+        }
+    }
+    assert!(
+        disconnected,
+        "Peer should disconnect after the last address is removed"
+    );
+
+    let dump = handle1.dump_state().await.unwrap();
+    assert!(!dump.persistent_peer_ids.contains(&node2_peer_id));
+    assert!(!dump.persistent_peer_addrs.contains(&live_addr));
+
+    handle1.shutdown().await.unwrap();
+    handle2.shutdown().await.unwrap();
+}
+
 /// Test race between add/remove and periodic dial_bootstrap_nodes
 #[tokio::test]
 async fn test_add_remove_race_with_periodic_dial() {
@@ -496,7 +457,8 @@ async fn test_add_remove_race_with_periodic_dial() {
     let keypair2 = Keypair::generate_ed25519();
     let base_port = 35000;
 
-    let node2_addr = TransportProtocol::Quic.multiaddr("127.0.0.1", base_port + 1);
+    let node2_peer_id = keypair2.public().to_peer_id();
+    let node2_addr = quic_multiaddr_with_peer_id("127.0.0.1", base_port + 1, node2_peer_id);
 
     // Initialize node1 with node2 in persistent_peers to ensure
     // the periodic dial_bootstrap_nodes task is actively running

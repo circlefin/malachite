@@ -2,8 +2,8 @@ use libp2p::{identify, swarm::ConnectionId, PeerId, Swarm};
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::BootstrapProtocol, request::RequestData, util::eq_ignore_peer_id, Discovery,
-    DiscoveryClient, OutboundState, State,
+    config::BootstrapProtocol, util::eq_ignore_peer_id, Discovery, DiscoveryClient, OutboundState,
+    State,
 };
 
 impl<C> Discovery<C>
@@ -225,26 +225,23 @@ where
             } else if self.state == State::Idle
                 && self.outbound_peers.len() < self.config.num_outbound_peers
             {
-                // If the initial discovery process is done and did not find enough peers,
-                // the peer will be outbound, otherwise it is ephemeral, except if later
-                // the peer is requested to be persistent (inbound).
+                // The initial discovery process is done and did not find enough peers.
+                // Hold the connection as ephemeral and let the configured selector fill
+                // the free outbound slots from every discovered peer, rather than
+                // granting them to whoever happens to connect first. The queued close
+                // is a no-op if the selector picks this peer, since a connection is only
+                // closed while it is still neither outbound nor inbound.
                 debug!(
                     peer = %peer_id, %connection_id,
-                    "Connection is outbound (incomplete initial discovery)"
+                    "Connection is ephemeral pending outbound selection (incomplete initial discovery)"
                 );
 
-                self.outbound_peers.insert(peer_id, OutboundState::Pending);
+                self.controller.close.add_to_queue(
+                    (peer_id, connection_id),
+                    Some(self.config.ephemeral_connection_timeout),
+                );
 
-                self.controller
-                    .connect_request
-                    .add_to_queue(RequestData::new(peer_id), None);
-
-                if self.outbound_peers.len() >= self.config.num_outbound_peers {
-                    debug!(
-                        count = self.outbound_peers.len(),
-                        "Minimum number of peers reached"
-                    );
-                }
+                self.select_outbound_peers(swarm);
             } else {
                 debug!(peer = %peer_id, %connection_id, "Connection is ephemeral");
 

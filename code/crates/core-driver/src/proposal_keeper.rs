@@ -391,3 +391,7 @@ where
         self.map.into_iter()
     }
 }
+
+#[cfg(test)]
+#[path = "proposal_keeper_tests.rs"]
+mod proposal_keeper_tests;

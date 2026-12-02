@@ -49,9 +49,9 @@ fn handle_effect(
         VerifyPolkaCertificate(_, _, _, r) => r.resume_with(Ok(())),
         VerifyRoundCertificate(_, _, _, r) => r.resume_with(Ok(())),
         VerifyCommitCertificate(_, _, _, r) => r.resume_with(Ok(())),
-        SignVote(vote, r) => r.resume_with(SignedVote::new(vote, Signature::test())),
+        SignVote(vote, r) => r.resume_with(Some(SignedVote::new(vote, Signature::test()))),
         SignProposal(proposal, r) => {
-            r.resume_with(SignedProposal::new(proposal, Signature::test()))
+            r.resume_with(Some(SignedProposal::new(proposal, Signature::test())))
         }
         WalAppend(_, entry, r) => {
             cap.wal.push(entry);
@@ -102,7 +102,7 @@ fn make_state(validators: &[Validator], my_addr: Address) -> State<TestContext> 
     )
 }
 
-/// Replay `wal` against a fresh state the way the engine does: restart the height, index
+/// Replay `wal` against a fresh state the way the engine does: start the height, index
 /// the log before feeding any of it back in, and drop the index once it is exhausted.
 /// Inputs that only arrive after recovery must be driven separately, on the returned
 /// state, so that they are subject to the live-path bounds again.
@@ -121,7 +121,6 @@ fn replay(
         vec![Input::StartHeight(
             Height::new(1),
             vs,
-            true,
             None,
             Default::default(),
         )],
@@ -166,7 +165,7 @@ fn restart_with_polka_certificate() {
     // Ordered consensus inputs to v3 before the crash.
     let inputs: Vec<Input<TestContext>> = vec![
         // Enter h=1, r=0.
-        Input::StartHeight(Height::new(1), vs.clone(), false, None, Default::default()),
+        Input::StartHeight(Height::new(1), vs.clone(), None, Default::default()),
         // Propose timer at r=0 fires: v3 prevotes nil at r=0.
         Input::TimeoutElapsed(Timeout::propose(Round::new(0))),
         // Peers' Precommit RoundCertificate(r=0, nil) carries 2f+1 precommits
@@ -300,7 +299,7 @@ fn restart_with_round_certificate() {
     let vs = ValidatorSet::new(validators.clone());
 
     let inputs: Vec<Input<TestContext>> = vec![
-        Input::StartHeight(Height::new(1), vs.clone(), false, None, Default::default()),
+        Input::StartHeight(Height::new(1), vs.clone(), None, Default::default()),
         Input::TimeoutElapsed(Timeout::propose(Round::new(0))),
         // 2f+1 Precommits for nil at r=0 delivered as a single RoundCertificate.
         Input::RoundCertificate(RoundCertificate::new_from_votes(
@@ -403,7 +402,7 @@ fn restart_with_far_ahead_round_certificate() {
     drive(
         &mut state_normal,
         vec![
-            Input::StartHeight(Height::new(1), vs.clone(), false, None, Default::default()),
+            Input::StartHeight(Height::new(1), vs.clone(), None, Default::default()),
             // Propose timer at r=0 fires: v3 prevotes nil at r=0.
             Input::TimeoutElapsed(Timeout::propose(Round::new(0))),
             // f+1 prevotes at the far round skip v3 straight there from r=0.

@@ -1365,14 +1365,17 @@ fn driver_skip_round_clears_scheduled_timeouts() {
 
     // Start round 0. The state machine schedules the Propose timeout,
     // which marks Propose as scheduled in the per-round bitfield.
-    driver
+    let outputs = driver
         .process(Input::NewRound(height, Round::new(0), v1.address))
         .expect("start round 0");
-    assert_ne!(
-        driver.round_state().scheduled_timeouts,
-        ScheduledTimeouts::default(),
-        "Propose timeout should be marked as scheduled after round 0 starts",
+    assert_eq!(
+        outputs,
+        vec![Output::ScheduleTimeout(Timeout::new(
+            Round::new(0),
+            TimeoutKind::Propose
+        ))]
     );
+    assert_propose_timeout_recorded(&driver);
 
     // Drive to round 1 via the skip-round threshold:
     // v1 and v2 prevote for a value in round 1 (f+1 votes from a future round).
@@ -1400,6 +1403,61 @@ fn driver_skip_round_clears_scheduled_timeouts() {
         driver.round_state().scheduled_timeouts,
         ScheduledTimeouts::default(),
         "scheduled timeouts must be cleared when the driver skips to a new round",
+    );
+}
+
+#[test]
+fn driver_proposer_without_valid_value_records_propose_timeout() {
+    let [(v1, sk1), (v2, _sk2), (v3, _sk3)] = make_validators([1, 1, 1]);
+
+    // We, v1, are the proposer and have no valid value yet.
+    let (_my_sk, my_addr) = (sk1, v1.address);
+
+    let ctx = TestContext::new();
+    let height = Height::new(1);
+
+    let vs = ValidatorSet::new(vec![v1, v2, v3]);
+    let mut driver = Driver::new(ctx, height, vs, my_addr, Default::default());
+
+    let outputs = driver
+        .process(Input::NewRound(height, Round::new(0), my_addr))
+        .expect("start round 0");
+
+    assert_eq!(
+        outputs,
+        vec![
+            Output::ScheduleTimeout(Timeout::new(Round::new(0), TimeoutKind::Propose)),
+            Output::GetValue(
+                height,
+                Round::new(0),
+                Timeout::new(Round::new(0), TimeoutKind::Propose),
+            ),
+        ]
+    );
+    assert_eq!(driver.round_state().step, Step::Propose);
+    assert_propose_timeout_recorded(&driver);
+}
+
+/// Checks that starting the round recorded exactly the Propose timeout in the
+/// round state's bookkeeping, and that it is then treated as a duplicate.
+///
+/// This must hold in release builds too, where `debug_assert!` is compiled out.
+#[track_caller]
+fn assert_propose_timeout_recorded(driver: &Driver<TestContext>) {
+    use malachitebft_core_state_machine::state::ScheduledTimeouts;
+
+    let mut expected = ScheduledTimeouts::default();
+    assert!(expected.check(TimeoutKind::Propose));
+    assert_eq!(
+        driver.round_state().scheduled_timeouts,
+        expected,
+        "only the Propose timeout should be recorded after the round starts",
+    );
+
+    let mut state = driver.round_state().clone();
+    assert!(
+        !state.check_timeout(TimeoutKind::Propose),
+        "Propose timeout should already be recorded as scheduled",
     );
 }
 

@@ -42,13 +42,13 @@ pub enum Response {
 
 #[derive(Debug)]
 pub enum NetworkEvent {
-    Kademlia(kad::Event),
+    Kademlia(Box<kad::Event>),
     RequestResponse(request_response::Event<Request, Response>),
 }
 
 impl From<kad::Event> for NetworkEvent {
     fn from(event: kad::Event) -> Self {
-        Self::Kademlia(event)
+        Self::Kademlia(Box::new(event))
     }
 }
 
@@ -156,6 +156,12 @@ pub trait DiscoveryClient: NetworkBehaviour {
     fn add_address(&mut self, peer: &PeerId, address: Multiaddr) -> RoutingUpdate;
 
     fn kbuckets(&mut self) -> impl Iterator<Item = KBucketRef<'_, KBucketKey<PeerId>, Addresses>>;
+
+    /// Returns the peer's score, if peer scoring is enabled and a score is available.
+    ///
+    /// Used to prioritize higher-scored peers (e.g. validators and persistent peers)
+    /// when selecting or repairing outbound connections.
+    fn peer_score(&self, peer: &PeerId) -> Option<f64>;
 
     fn send_request(&mut self, peer_id: &PeerId, req: Request) -> OutboundRequestId;
 

@@ -23,6 +23,7 @@ config.workspace = true
 derive-where.workspace = true
 eyre.workspace = true
 itertools.workspace = true
+multiaddr.workspace = true
 prost.workspace = true
 rand.workspace = true
 redb.workspace = true

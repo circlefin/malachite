@@ -54,7 +54,6 @@ fn start_required_height(
         input: Input::StartHeight(
             Height::new(1),
             vs,
-            false,
             None,
             VoteExtensionPolicy::Required
         ),
@@ -108,9 +107,9 @@ fn handle_effect(
     Ok(match effect {
         VerifySignature(_, _, r) => r.resume_with(true),
         VerifyVoteExtension(_, _, _, _, _, _, r) => r.resume_with(Ok(())),
-        SignVote(vote, r) => r.resume_with(SignedVote::new(vote, Signature::test())),
+        SignVote(vote, r) => r.resume_with(Some(SignedVote::new(vote, Signature::test()))),
         SignProposal(proposal, r) => {
-            r.resume_with(SignedProposal::new(proposal, Signature::test()))
+            r.resume_with(Some(SignedProposal::new(proposal, Signature::test())))
         }
         WalAppend(_, entry, r) => {
             cap.wal.push(entry);

@@ -54,11 +54,19 @@ struct Harness {
     signature: Signature,
     /// Vote extension this harness's application hands back, if any.
     extension: Option<&'static [u8]>,
+    /// Whether this harness's signer declines every vote it is asked to sign.
+    refuses: bool,
+    /// Whether this harness's signer declines every proposal it is asked to sign.
+    refuses_proposals: bool,
     wal: RefCell<Vec<Input<TestContext>>>,
     published: RefCell<Vec<SignedConsensusMsg<TestContext>>>,
     extended_votes: Cell<u32>,
     signed_votes: Cell<u32>,
     signed_proposals: Cell<u32>,
+    liveness_msgs: Cell<u32>,
+    /// Rounds we were asked to restream a proposal for.
+    restreamed_rounds: RefCell<Vec<Round>>,
+    scheduled_timeouts: RefCell<Vec<Timeout>>,
 }
 
 impl Harness {
@@ -66,16 +74,33 @@ impl Harness {
         Self {
             signature,
             extension: None,
+            refuses: false,
+            refuses_proposals: false,
             wal: RefCell::new(Vec::new()),
             published: RefCell::new(Vec::new()),
             extended_votes: Cell::new(0),
             signed_votes: Cell::new(0),
             signed_proposals: Cell::new(0),
+            liveness_msgs: Cell::new(0),
+            restreamed_rounds: RefCell::new(Vec::new()),
+            scheduled_timeouts: RefCell::new(Vec::new()),
         }
     }
 
     fn with_extension(mut self, extension: &'static [u8]) -> Self {
         self.extension = Some(extension);
+        self
+    }
+
+    /// A signer that declines, as a watermarked remote signer does at a promotion.
+    fn refusing(mut self) -> Self {
+        self.refuses = true;
+        self
+    }
+
+    /// Declines proposals only, so a scenario can still reach the round it needs to propose in.
+    fn refusing_proposals(mut self) -> Self {
+        self.refuses_proposals = true;
         self
     }
 
@@ -98,12 +123,37 @@ impl Harness {
 
             SignVote(vote, r) => {
                 self.signed_votes.set(self.signed_votes.get() + 1);
-                r.resume_with(SignedVote::new(vote, self.signature))
+
+                if self.refuses {
+                    r.resume_with(None)
+                } else {
+                    r.resume_with(Some(SignedVote::new(vote, self.signature)))
+                }
             }
 
             SignProposal(proposal, r) => {
                 self.signed_proposals.set(self.signed_proposals.get() + 1);
-                r.resume_with(SignedProposal::new(proposal, self.signature))
+
+                if self.refuses_proposals {
+                    r.resume_with(None)
+                } else {
+                    r.resume_with(Some(SignedProposal::new(proposal, self.signature)))
+                }
+            }
+
+            PublishLivenessMsg(_, r) => {
+                self.liveness_msgs.set(self.liveness_msgs.get() + 1);
+                r.resume_with(())
+            }
+
+            RestreamProposal(_, round, _, _, _, r) => {
+                self.restreamed_rounds.borrow_mut().push(round);
+                r.resume_with(())
+            }
+
+            ScheduleTimeout(timeout, r) => {
+                self.scheduled_timeouts.borrow_mut().push(timeout);
+                r.resume_with(())
             }
 
             WalAppend(_, entry, r) => {
@@ -173,7 +223,6 @@ fn start_height(
         input: Input::StartHeight(
             Height::new(HEIGHT),
             vs,
-            false,
             Some(Duration::from_secs(3600)),
             policy
         ),
@@ -345,6 +394,44 @@ fn capture_nil_prevote(validators: &[Validator], my_addr: Address) -> Vec<Input<
     wal
 }
 
+/// Same round as [`capture_nil_prevote`], but the signer declines, so the log holds the
+/// abstention instead of a vote.
+fn capture_abstained_prevote(
+    validators: &[Validator],
+    my_addr: Address,
+) -> Vec<Input<TestContext>> {
+    let metrics = Metrics::new();
+    let mut state = make_state(validators, my_addr);
+    start_height(
+        &mut state,
+        &metrics,
+        validators,
+        VoteExtensionPolicy::Disabled,
+    );
+
+    let harness = Harness::new(live_signature()).refusing();
+    drive(
+        &mut state,
+        &metrics,
+        &harness,
+        vec![Input::TimeoutElapsed(Timeout::propose(Round::new(0)))],
+    );
+
+    let wal = harness.wal.into_inner();
+    assert!(
+        matches!(
+            wal.as_slice(),
+            [
+                Input::TimeoutElapsed(_),
+                Input::Abstained(RecordKind::Prevote, _)
+            ]
+        ),
+        "expected the log to hold the timeout and then our abstention, got {wal:?}"
+    );
+
+    wal
+}
+
 /// Drive the round-1 proposer through a round-0 polka and a round-0 precommit timeout, so that
 /// on entering round 1 it re-proposes its valid value without asking the application. Returns
 /// what it recorded.
@@ -360,6 +447,7 @@ fn capture_reproposal(
         VoteExtensionPolicy::Disabled,
         Harness::new(live_signature()),
     )
+    .1
 }
 
 fn capture_reproposal_with(
@@ -368,7 +456,7 @@ fn capture_reproposal_with(
     value: &Value,
     policy: VoteExtensionPolicy,
     harness: Harness,
-) -> Vec<Input<TestContext>> {
+) -> (Harness, Vec<Input<TestContext>>) {
     let round0_proposer = validators[0].address;
     let others: Vec<Address> = validators
         .iter()
@@ -410,26 +498,47 @@ fn capture_reproposal_with(
         ],
     );
 
-    let our_reproposal = harness
-        .published_proposals()
-        .into_iter()
-        .find(|p| p.round() == Round::new(1) && *p.validator_address() == my_addr);
-    assert!(
-        our_reproposal.is_some(),
-        "expected a round-1 re-proposal of our own; published {:?}",
-        harness.published_proposals()
-    );
+    let ours = |p: &SignedProposal<TestContext>| {
+        p.round() == Round::new(1) && *p.validator_address() == my_addr
+    };
 
-    let wal = harness.wal.into_inner();
-    assert!(
-        wal.iter().any(|entry| matches!(
+    if harness.refuses_proposals {
+        assert!(
+            !harness.published_proposals().iter().any(ours),
+            "a declined re-proposal must not be published; published {:?}",
+            harness.published_proposals()
+        );
+    } else {
+        assert!(
+            harness.published_proposals().iter().any(ours),
+            "expected a round-1 re-proposal of our own; published {:?}",
+            harness.published_proposals()
+        );
+    }
+
+    let refused = harness.refuses_proposals;
+    let wal = harness.wal.borrow().clone();
+
+    let recorded = wal.iter().any(|entry| {
+        matches!(
             entry,
             Input::Proposal(p) if p.round() == Round::new(1) && *p.validator_address() == my_addr
-        )),
-        "expected our round-1 re-proposal in the log, got {wal:?}"
-    );
+        )
+    });
 
-    wal
+    if refused {
+        assert!(
+            !recorded,
+            "a declined re-proposal must not reach the log, got {wal:?}"
+        );
+    } else {
+        assert!(
+            recorded,
+            "expected our round-1 re-proposal in the log, got {wal:?}"
+        );
+    }
+
+    (harness, wal)
 }
 
 /// Drive a node to a non-nil precommit carrying a vote extension, then hand it a round
@@ -827,7 +936,7 @@ fn vote_whose_extension_alone_differs_is_republished_from_the_record() {
     // nothing about and sign them non-deterministically. A precommit that agrees on everything
     // the algorithm acts upon but carries a different extension is therefore not evidence of a
     // state-machine bug, and halting on it would be a self-inflicted outage.
-    let wal = capture_reproposal_with(
+    let (_, wal) = capture_reproposal_with(
         &validators,
         my_addr,
         &value,
@@ -965,5 +1074,171 @@ fn a_precommit_echoed_back_by_a_round_certificate_still_verifies() {
         ours,
         vec![cast],
         "the precommit we cast must be republished, extension included"
+    );
+}
+
+#[test]
+fn a_refused_vote_is_recorded_as_an_abstention() {
+    let validators = four_validators();
+    let my_addr = validators[1].address;
+
+    // `capture_abstained_prevote` asserts the shape; this pins the round, and that nothing was
+    // published for a vote that was never signed.
+    let wal = capture_abstained_prevote(&validators, my_addr);
+
+    assert_eq!(
+        wal.last(),
+        Some(&Input::Abstained(RecordKind::Prevote, Round::new(0))),
+        "the refusal must leave a record of the round it applied to"
+    );
+}
+
+#[test]
+fn a_replayed_abstention_is_honoured_without_asking_the_signer() {
+    let validators = four_validators();
+    let my_addr = validators[1].address;
+
+    let wal = capture_abstained_prevote(&validators, my_addr);
+
+    // The replay signer would sign: if the abstention were not read from the log, this replay
+    // would consult it, get a signature, and publish a vote the live run never cast.
+    let (harness, result) = replay(&validators, my_addr, &wal);
+    expect_ok("replay", result);
+
+    assert_eq!(
+        harness.signed_votes.get(),
+        0,
+        "a recorded abstention must be honoured from the log, not re-asked of the signer"
+    );
+    assert!(
+        harness.published_votes().is_empty(),
+        "replaying an abstention must publish nothing, got {:?}",
+        harness.published_votes()
+    );
+}
+
+#[test]
+fn an_abstention_missing_from_the_log_falls_back_to_the_signer() {
+    let validators = four_validators();
+    let my_addr = validators[1].address;
+
+    // A log written before abstentions were recorded, or a crash between the refusal and its
+    // record: the trigger is there, the abstention is not. Asking again is the only option, and
+    // is why the record exists — here the replay signer answers differently and we vote.
+    let mut wal = capture_abstained_prevote(&validators, my_addr);
+    wal.pop();
+
+    let (harness, result) = replay(&validators, my_addr, &wal);
+    expect_ok("replay", result);
+
+    assert_eq!(
+        harness.signed_votes.get(),
+        1,
+        "with no record either way, the signer must be consulted"
+    );
+    assert_eq!(
+        harness.published_votes().len(),
+        1,
+        "and its answer acted on"
+    );
+}
+
+/// Same scenario as [`capture_reproposal`], but the signer declines the re-proposal.
+fn capture_abstained_reproposal(
+    validators: &[Validator],
+    my_addr: Address,
+    value: &Value,
+) -> (Harness, Vec<Input<TestContext>>) {
+    capture_reproposal_with(
+        validators,
+        my_addr,
+        value,
+        VoteExtensionPolicy::Disabled,
+        Harness::new(live_signature()).refusing_proposals(),
+    )
+}
+
+#[test]
+fn a_refused_proposal_is_recorded_and_skips_the_whole_propose_path() {
+    let validators = four_validators();
+    let my_addr = validators[1].address;
+    let value = Value::new(0x9e57);
+
+    // Round-1 proposer, re-proposing its valid value — the branch that also publishes a polka
+    // certificate and restreams. A refusal has to skip all of it, and must not trip the
+    // `MissingPolkaCertificate` check on the way past.
+    let harness = Harness::new(live_signature()).refusing_proposals();
+    let (_, wal) = capture_reproposal_with(
+        &validators,
+        my_addr,
+        &value,
+        VoteExtensionPolicy::Disabled,
+        harness,
+    );
+
+    assert!(
+        wal.contains(&Input::Abstained(RecordKind::Proposal, Round::new(1))),
+        "the refusal must leave a record for the round it applied to, got {wal:?}"
+    );
+    assert!(
+        !wal.iter().any(|entry| {
+            matches!(entry, Input::Proposal(p) if *p.validator_address() == my_addr)
+        }),
+        "no proposal of ours may reach the log when the signer declined"
+    );
+}
+
+#[test]
+fn a_replayed_proposal_abstention_is_honoured_without_asking_the_signer() {
+    let validators = four_validators();
+    let my_addr = validators[1].address;
+    let value = Value::new(0x9e57);
+
+    let (_, wal) = capture_abstained_reproposal(&validators, my_addr, &value);
+
+    // The replay signer would sign. If the abstention were not read from the log, this replay
+    // would propose — and would also publish a polka certificate and restream.
+    let (harness, result) = replay(&validators, my_addr, &wal);
+    expect_ok("replay", result);
+
+    assert_eq!(
+        harness.signed_proposals.get(),
+        0,
+        "a recorded abstention must be honoured from the log, not re-asked of the signer"
+    );
+    assert!(
+        harness.published_proposals().is_empty(),
+        "replaying an abstention must publish no proposal, got {:?}",
+        harness.published_proposals()
+    );
+    // The re-proposal branch is the part of the propose path with more to skip than the vote
+    // path: it restreams and publishes a polka certificate, and can raise
+    // `MissingPolkaCertificate`. `expect_ok` above covers the last of those. Restreaming is the
+    // one signal specific to this branch — the precommit path publishes a liveness message of its
+    // own, so that count says nothing here.
+    assert!(
+        !harness.restreamed_rounds.borrow().contains(&Round::new(1)),
+        "nothing may be restreamed for a re-proposal that is not being made, got {:?}",
+        harness.restreamed_rounds.borrow()
+    );
+}
+
+#[test]
+fn a_refused_re_proposal_still_arms_the_propose_timeout() {
+    let validators = four_validators();
+    let my_addr = validators[1].address;
+    let value = Value::new(0x9e57);
+
+    let (harness, _wal) = capture_abstained_reproposal(&validators, my_addr, &value);
+
+    // A re-proposal carries no propose timeout of its own, so without this the node would sit in
+    // `Step::Propose` and never prevote nil. Reasoning at the abstain branch in `handle::driver`.
+    assert!(
+        harness
+            .scheduled_timeouts
+            .borrow()
+            .contains(&Timeout::propose(Round::new(1))),
+        "abstaining from a re-proposal must arm the propose timeout; scheduled {:?}",
+        harness.scheduled_timeouts.borrow()
     );
 }

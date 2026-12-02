@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use malachitebft_core_types::{
     CommitCertificate, CommitSignature, ExtendedCommitCertificate, NilOrVal, PolkaCertificate,
-    PolkaSignature, Round, SignedVote, Vote as _, VoteExtensions,
+    PolkaSignature, Round, SignedVote, Vote as _, VoteExtensions, VoteType,
 };
 use malachitebft_test::proposer_selector::{FixedProposer, ProposerSelector};
 use malachitebft_test::utils::validators::make_validators;
@@ -351,4 +351,71 @@ fn polka_certificate_equivocates_against_prior_network_vote() {
         evidence.get(&v3.address).is_none(),
         "no evidence for duplicate non-equivocating vote"
     );
+}
+
+/// A certified precommit must supersede a conflicting precommit previously
+/// recorded from the same validator as a network vote: the vote keeper's
+/// effective vote for that validator becomes the certified value, while the
+/// equivocation is still recorded as evidence.
+#[test]
+fn certified_precommit_supersedes_conflicting_network_vote() {
+    let [(v1, _sk1), (v2, sk2), (v3, _sk3), (v4, sk4)] = make_validators(VOTING_POWER);
+    let my_addr = v1.address;
+    let validator_set = ValidatorSet::new(vec![v1.clone(), v2.clone(), v3.clone(), v4.clone()]);
+
+    let sel = Arc::new(FixedProposer::new(my_addr));
+    let height = Height::new(1);
+    let round = Round::new(0);
+    let value_a = Value::new(100);
+    let value_b = Value::new(200);
+    let proposer = sel.select_proposer(height, round, &validator_set);
+
+    let mut driver = new_driver(my_addr, validator_set);
+    driver
+        .process(Input::NewRound(height, round, proposer))
+        .expect("NewRound accepted");
+
+    // v2 precommits for A as a network message.
+    let precommit_for_a =
+        Vote::new_precommit(height, round, NilOrVal::Val(value_a.id()), v2.address);
+    let signed_precommit_for_a = SignedVote::new(
+        precommit_for_a.clone(),
+        sk2.sign(&precommit_for_a.to_sign_bytes()),
+    );
+    driver
+        .process(Input::Vote(signed_precommit_for_a))
+        .expect("network precommit for A accepted");
+
+    let stored_value = |driver: &Driver<TestContext>| {
+        driver
+            .votes()
+            .per_round(round)
+            .and_then(|per_round| per_round.get_vote(VoteType::Precommit, &v2.address))
+            .map(|vote| *vote.value())
+    };
+
+    assert_eq!(stored_value(&driver), Some(NilOrVal::Val(value_a.id())));
+
+    // cert_b: v2 and v4 precommit for B (70/100, valid commit certificate).
+    let cert_b = CommitCertificate {
+        height,
+        round,
+        value_id: value_b.id(),
+        commit_signatures: vec![
+            sign_precommit(&sk2, height, round, &value_b, v2.address),
+            sign_precommit(&sk4, height, round, &value_b, v4.address),
+        ],
+    };
+    driver
+        .process(Input::CommitCertificate(without_extensions(cert_b)))
+        .expect("commit certificate for B accepted");
+
+    // The certified precommit for B has superseded v2's network precommit for A.
+    assert_eq!(stored_value(&driver), Some(NilOrVal::Val(value_b.id())));
+
+    let evidence = driver.votes().evidence();
+    let entries = evidence
+        .get(&v2.address)
+        .expect("evidence recorded for equivocating validator");
+    assert_eq!(entries.len(), 1);
 }

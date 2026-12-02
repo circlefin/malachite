@@ -1,8 +1,7 @@
 use malachitebft_core_types::{NilOrVal, Round, SignedVote};
 use malachitebft_test::{Address, Height, PrivateKey, TestContext, ValueId, Vote};
 
-use arc_malachitebft_core_votekeeper::evidence::MAX_EVIDENCE_PER_VALIDATOR;
-use arc_malachitebft_core_votekeeper::EvidenceMap;
+use super::{EvidenceMap, MAX_EVIDENCE_PER_VALIDATOR};
 
 #[derive(Clone, Copy)]
 enum VoteType {

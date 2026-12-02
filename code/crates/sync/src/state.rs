@@ -294,21 +294,4 @@ where
         });
         cancelled
     }
-
-    /// Drop every pending request.
-    ///
-    /// Returns the request ids of cleared entries that were still in flight, so
-    /// the caller can cancel the matching engine-side timer and network request.
-    /// Reservations (`inflight == false`) are omitted: their timer was already
-    /// cancelled when the response arrived.
-    pub fn clear_pending_requests(&mut self) -> Vec<OutboundRequestId> {
-        let cancelled: Vec<OutboundRequestId> = self
-            .pending_requests
-            .iter()
-            .filter(|(_, entry)| entry.inflight)
-            .map(|(request_id, _)| request_id.clone())
-            .collect();
-        self.pending_requests.clear();
-        cancelled
-    }
 }

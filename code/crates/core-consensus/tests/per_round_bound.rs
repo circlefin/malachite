@@ -6,7 +6,8 @@
 //! matching entries when the source bucket is full, or retained at a round where it holds a polka
 //! certificate. Sync values retain their source round because they carry verified commit
 //! certificates. A proposal may exceed its bucket's cap when its value holds a polka certificate
-//! at the same round.
+//! at the same round. `State::value_admission` snapshots the consensus-value verdict, so an
+//! application can skip validating a value that would be dropped.
 //! Flooding does not defeat equivocation accountability: the two retained proposals are still
 //! forwarded to the driver, which records the evidence.
 
@@ -15,7 +16,7 @@ use std::vec::Vec;
 use arc_malachitebft_core_consensus::full_proposal::MAX_PROPOSALS_PER_ROUND;
 use arc_malachitebft_core_consensus::{
     process, Effect, Error, Input, Params, ProposedValue, Resumable, Resume, SignedConsensusMsg,
-    State, ValuePayload,
+    State, ValueAdmission, ValuePayload,
 };
 use malachitebft_core_driver::proposal_keeper::MAX_EVIDENCE_PER_VALIDATOR;
 use malachitebft_core_types::{
@@ -33,6 +34,7 @@ use malachitebft_test::{
 struct Captured {
     wal: Vec<Input<TestContext>>,
     published_votes: Vec<SignedVote<TestContext>>,
+    started_rounds: Vec<(Height, Round, ValueAdmission<TestContext>)>,
 }
 
 fn handle_effect(
@@ -45,9 +47,9 @@ fn handle_effect(
         VerifyPolkaCertificate(_, _, _, r) => r.resume_with(Ok(())),
         VerifyRoundCertificate(_, _, _, r) => r.resume_with(Ok(())),
         VerifyCommitCertificate(_, _, _, r) => r.resume_with(Ok(())),
-        SignVote(vote, r) => r.resume_with(SignedVote::new(vote, Signature::test())),
+        SignVote(vote, r) => r.resume_with(Some(SignedVote::new(vote, Signature::test()))),
         SignProposal(proposal, r) => {
-            r.resume_with(SignedProposal::new(proposal, Signature::test()))
+            r.resume_with(Some(SignedProposal::new(proposal, Signature::test())))
         }
         ExtendVote(_, _, _, _, r) => r.resume_with(None),
         VerifyVoteExtension(_, _, _, _, _, _, r) => r.resume_with(Ok(())),
@@ -59,6 +61,10 @@ fn handle_effect(
             if let SignedConsensusMsg::Vote(vote) = msg {
                 cap.published_votes.push(vote);
             }
+            r.resume_with(())
+        }
+        StartRound(height, round, _, _, admission, r) => {
+            cap.started_rounds.push((height, round, admission));
             r.resume_with(())
         }
         _ => Resume::Continue,
@@ -218,7 +224,6 @@ fn consensus_proposed_values_are_bounded_per_round() {
     let mut inputs = vec![Input::StartHeight(
         Height::new(1),
         ValidatorSet::new(validators.clone()),
-        false,
         None,
         Default::default(),
     )];
@@ -272,7 +277,6 @@ fn assert_reproposal_emits_value_prevote(order: ReproposalInputOrder) {
     let mut inputs = vec![Input::StartHeight(
         height,
         ValidatorSet::new(validators.clone()),
-        false,
         None,
         Default::default(),
     )];
@@ -374,7 +378,6 @@ fn assert_reproposal_emits_value_prevote(order: ReproposalInputOrder) {
     let mut replay_inputs = vec![Input::StartHeight(
         height,
         ValidatorSet::new(validators.clone()),
-        true,
         None,
         Default::default(),
     )];
@@ -425,7 +428,6 @@ fn sync_proposed_values_bypass_the_bound() {
     let mut inputs = vec![Input::StartHeight(
         Height::new(1),
         ValidatorSet::new(validators.clone()),
-        false,
         None,
         Default::default(),
     )];
@@ -476,7 +478,6 @@ fn sync_value_stored_beyond_cap_pairs_with_later_same_round_proposal() {
     let mut inputs = vec![Input::StartHeight(
         height,
         ValidatorSet::new(validators.clone()),
-        false,
         None,
         Default::default(),
     )];
@@ -535,7 +536,6 @@ fn proposed_values_with_polkas_at_other_rounds_preserve_source_bound() {
     let mut inputs = vec![Input::StartHeight(
         height,
         ValidatorSet::new(validators.clone()),
-        false,
         None,
         Default::default(),
     )];
@@ -619,7 +619,6 @@ fn proposed_value_uses_deterministic_polka_round_across_certificate_orders() {
         let mut inputs = vec![Input::StartHeight(
             height,
             ValidatorSet::new(validators.clone()),
-            false,
             None,
             Default::default(),
         )];
@@ -682,7 +681,6 @@ fn polka_certified_value_uses_full_certificate_round_bucket_after_replay() {
     let mut setup_inputs = vec![Input::StartHeight(
         height,
         ValidatorSet::new(validators.clone()),
-        false,
         None,
         Default::default(),
     )];
@@ -715,7 +713,6 @@ fn polka_certified_value_uses_full_certificate_round_bucket_after_replay() {
     let mut replay_inputs = vec![Input::StartHeight(
         height,
         ValidatorSet::new(validators.clone()),
-        true,
         None,
         Default::default(),
     )];
@@ -773,7 +770,6 @@ fn valid_redelivery_updates_matching_full_entry_when_source_round_is_full() {
     let mut inputs = vec![Input::StartHeight(
         height,
         ValidatorSet::new(validators.clone()),
-        false,
         None,
         Default::default(),
     )];
@@ -834,7 +830,6 @@ fn polka_certified_value_is_admitted_when_redelivered_after_the_certificate() {
     let mut inputs = vec![Input::StartHeight(
         Height::new(1),
         ValidatorSet::new(validators.clone()),
-        false,
         None,
         Default::default(),
     )];
@@ -902,7 +897,6 @@ fn assert_polka_certified_proposal_cap_behavior(certificate_round: u32, expected
     let mut inputs = vec![Input::StartHeight(
         Height::new(1),
         ValidatorSet::new(validators.clone()),
-        false,
         None,
         Default::default(),
     )];
@@ -985,7 +979,6 @@ fn flooding_proposals_records_at_most_one_evidence_pair() {
     let mut inputs = vec![Input::StartHeight(
         Height::new(1),
         vs,
-        false,
         None,
         Default::default(),
     )];
@@ -1020,6 +1013,76 @@ fn flooding_proposals_records_at_most_one_evidence_pair() {
 }
 
 #[test]
+fn proposal_completing_a_polka_round_value_records_equivocation() {
+    let validators: Vec<_> = make_validators([1, 1, 1])
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect();
+    let height = Height::new(1);
+    let source_round = Round::new(0);
+    let certificate_round = Round::new(1);
+    let proposer_state = make_state(
+        &validators,
+        validators[0].address,
+        ValuePayload::ProposalAndParts,
+    );
+    let source_proposer = *proposer_state.get_proposer(height, source_round);
+    let certificate_proposer = *proposer_state.get_proposer(height, certificate_round);
+    let driven_proposers = [source_proposer, certificate_proposer];
+    let me = validators
+        .iter()
+        .find(|validator| !driven_proposers.contains(&validator.address))
+        .expect("a validator that does not propose in the driven rounds")
+        .address;
+    let mut state = make_state(&validators, me, ValuePayload::ProposalAndParts);
+
+    let certified = MAX_PROPOSALS_PER_ROUND as u64;
+    let first = signed_proposal(certificate_proposer, 1, certified + 1);
+    let second = signed_proposal(certificate_proposer, 1, certified);
+
+    let mut inputs = vec![Input::StartHeight(
+        height,
+        ValidatorSet::new(validators.clone()),
+        None,
+        Default::default(),
+    )];
+    // Fill the source-round bucket so the certified value is retained at its certificate round.
+    inputs.extend((0..MAX_PROPOSALS_PER_ROUND as u64).map(|value| {
+        Input::ProposedValue(
+            proposed_value(source_proposer, 0, value),
+            ValueOrigin::Consensus,
+        )
+    }));
+    inputs.push(Input::Proposal(first.clone()));
+    inputs.push(Input::PolkaCertificate(polka_certificate(
+        &validators,
+        1,
+        certified,
+    )));
+    inputs.push(Input::ProposedValue(
+        proposed_value(source_proposer, 0, certified),
+        ValueOrigin::Consensus,
+    ));
+    // The certificate-round proposer signs a second proposal, for the certified value.
+    inputs.push(Input::Proposal(second.clone()));
+
+    let captured = drive(&mut state, inputs);
+
+    assert!(state
+        .full_proposal_at_round_and_value(&height, certificate_round, &Value::new(certified))
+        .is_some());
+    assert_eq!(
+        proposals_in_wal(&captured),
+        vec![first.clone(), second.clone()]
+    );
+    let evidence = state.driver.take_proposal_evidence();
+    assert_eq!(
+        evidence.get(&certificate_proposer),
+        Some(&vec![(first, second)])
+    );
+}
+
+#[test]
 fn proposal_evidence_and_wal_are_capped_per_validator() {
     let validators: Vec<_> = make_validators([1, 1, 1])
         .into_iter()
@@ -1048,7 +1111,6 @@ fn proposal_evidence_and_wal_are_capped_per_validator() {
         Input::StartHeight(
             Height::new(1),
             validator_set.clone(),
-            false,
             None,
             Default::default(),
         ),
@@ -1081,7 +1143,6 @@ fn proposal_evidence_and_wal_are_capped_per_validator() {
     let mut replay_inputs = vec![Input::StartHeight(
         Height::new(1),
         validator_set,
-        true,
         None,
         Default::default(),
     )];
@@ -1095,4 +1156,370 @@ fn proposal_evidence_and_wal_are_capped_per_validator() {
         .cloned()
         .expect("replayed proposal evidence");
     assert_eq!(replayed, retained);
+}
+
+/// Checks a consensus value against a fresh [`State::value_admission`] snapshot, then delivers the
+/// value and checks that the proposed-value handler reached the same verdict.
+fn assert_admission_matches_handler(
+    state: &mut State<TestContext>,
+    metrics: &Metrics,
+    value: ProposedValue<TestContext>,
+    expected: bool,
+) {
+    let value_id = value.value.id();
+    assert_eq!(
+        state
+            .value_admission()
+            .admit(value.height, value.round, &value_id),
+        expected,
+        "ValueAdmission::admit for {value_id:?} at round {}",
+        value.round,
+    );
+
+    let mut cap = Captured::default();
+    drive_into(
+        state,
+        vec![Input::ProposedValue(value, ValueOrigin::Consensus)],
+        metrics,
+        &mut cap,
+    );
+
+    assert_eq!(
+        proposed_values_in_wal(&cap) == 1,
+        expected,
+        "the proposed-value handler disagreed on {value_id:?}",
+    );
+}
+
+fn start_height_one(state: &mut State<TestContext>, validators: &[Validator], metrics: &Metrics) {
+    drive_into(
+        state,
+        vec![Input::StartHeight(
+            Height::new(1),
+            ValidatorSet::new(validators.to_vec()),
+            None,
+            Default::default(),
+        )],
+        metrics,
+        &mut Captured::default(),
+    );
+}
+
+/// A state at height 1 whose round-0 bucket is full of distinct consensus values from `proposer`.
+fn state_with_full_round(
+    validators: &[Validator],
+    me: Address,
+    proposer: Address,
+    metrics: &Metrics,
+) -> State<TestContext> {
+    let mut state = make_state(validators, me, ValuePayload::ProposalAndParts);
+    start_height_one(&mut state, validators, metrics);
+    drive_into(
+        &mut state,
+        (0..MAX_PROPOSALS_PER_ROUND as u64)
+            .map(|value| {
+                Input::ProposedValue(proposed_value(proposer, 0, value), ValueOrigin::Consensus)
+            })
+            .collect(),
+        metrics,
+        &mut Captured::default(),
+    );
+    state
+}
+
+#[test]
+fn value_admission_rejects_a_new_distinct_value_once_the_round_is_full() {
+    let validators: Vec<_> = make_validators([1, 1, 1])
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect();
+    let me = validators[0].address;
+    let proposer = validators[1].address;
+    let metrics = Metrics::new();
+    let mut state = make_state(&validators, me, ValuePayload::ProposalAndParts);
+    start_height_one(&mut state, &validators, &metrics);
+
+    // One snapshot taken before the batch counts the batch's own values against the cap.
+    let mut batch = state.value_admission();
+    for value in 0..=(MAX_PROPOSALS_PER_ROUND as u64) {
+        let has_room = value < MAX_PROPOSALS_PER_ROUND as u64;
+        assert_eq!(
+            batch.admit(Height::new(1), Round::new(0), &Value::new(value).id()),
+            has_room
+        );
+        assert_admission_matches_handler(
+            &mut state,
+            &metrics,
+            proposed_value(proposer, 0, value),
+            has_room,
+        );
+    }
+}
+
+#[test]
+fn value_admission_admits_a_value_already_in_the_full_round() {
+    let validators: Vec<_> = make_validators([1, 1, 1])
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect();
+    let me = validators[0].address;
+    let proposer = validators[1].address;
+    let metrics = Metrics::new();
+    let mut state = state_with_full_round(&validators, me, proposer, &metrics);
+
+    assert_admission_matches_handler(&mut state, &metrics, proposed_value(proposer, 0, 0), true);
+}
+
+#[test]
+fn value_admission_admits_a_polka_certified_value_beyond_the_cap() {
+    let validators: Vec<_> = make_validators([1, 1, 1])
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect();
+    let me = validators[0].address;
+    let proposer = validators[1].address;
+    let metrics = Metrics::new();
+    let mut state = state_with_full_round(&validators, me, proposer, &metrics);
+
+    let height = Height::new(1);
+    let certified_at_source_round = MAX_PROPOSALS_PER_ROUND as u64 + 1;
+    let certified_at_later_round = certified_at_source_round + 1;
+    drive_into(
+        &mut state,
+        vec![
+            Input::PolkaCertificate(polka_certificate(&validators, 0, certified_at_source_round)),
+            Input::PolkaCertificate(polka_certificate(&validators, 1, certified_at_later_round)),
+        ],
+        &metrics,
+        &mut Captured::default(),
+    );
+
+    assert_admission_matches_handler(
+        &mut state,
+        &metrics,
+        proposed_value(proposer, 0, certified_at_source_round),
+        true,
+    );
+
+    // The proposal-message check only honours a polka at the value's own round, so it would
+    // drop this value; the proposed-value handler retains it at the certificate round.
+    assert!(state.exceeds_per_round_cap(
+        height,
+        Round::new(0),
+        &Value::new(certified_at_later_round).id()
+    ));
+    assert_admission_matches_handler(
+        &mut state,
+        &metrics,
+        proposed_value(proposer, 0, certified_at_later_round),
+        true,
+    );
+}
+
+#[test]
+fn value_admission_counts_a_polka_certified_value_at_its_certificate_round() {
+    let validators: Vec<_> = make_validators([1, 1, 1])
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect();
+    let me = validators[0].address;
+    let proposer = validators[1].address;
+    let metrics = Metrics::new();
+    let mut state = state_with_full_round(&validators, me, proposer, &metrics);
+
+    let height = Height::new(1);
+    let certified = MAX_PROPOSALS_PER_ROUND as u64 + 1;
+    drive_into(
+        &mut state,
+        vec![Input::PolkaCertificate(polka_certificate(
+            &validators,
+            1,
+            certified,
+        ))],
+        &metrics,
+        &mut Captured::default(),
+    );
+
+    // The certified value arrives for the full round 0 and is kept at round 1, where it then
+    // leaves room for one more distinct value.
+    let mut batch = state.value_admission();
+    let fills_round_one = certified + 1;
+    let beyond_round_one = certified + 2;
+    for (round, value, expected) in [
+        (0, certified, true),
+        (1, fills_round_one, true),
+        (1, beyond_round_one, false),
+    ] {
+        assert_eq!(
+            batch.admit(height, Round::new(round), &Value::new(value).id()),
+            expected,
+            "batch verdict for value {value} at round {round}",
+        );
+        assert_admission_matches_handler(
+            &mut state,
+            &metrics,
+            proposed_value(proposer, round, value),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn value_admission_admits_a_value_matching_a_proposal_at_another_round() {
+    let validators: Vec<_> = make_validators([1, 1, 1])
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect();
+    let height = Height::new(1);
+    let source_round = Round::new(0);
+    let proposal_round = Round::new(1);
+    let value = MAX_PROPOSALS_PER_ROUND as u64;
+    let proposer_state = make_state(
+        &validators,
+        validators[0].address,
+        ValuePayload::ProposalAndParts,
+    );
+    let source_proposer = *proposer_state.get_proposer(height, source_round);
+    let proposal_proposer = *proposer_state.get_proposer(height, proposal_round);
+    let driven_proposers = [source_proposer, proposal_proposer];
+    let me = validators
+        .iter()
+        .find(|validator| !driven_proposers.contains(&validator.address))
+        .expect("a validator that does not propose in the driven rounds")
+        .address;
+    let metrics = Metrics::new();
+    let mut state = make_state(&validators, me, ValuePayload::ProposalAndParts);
+    start_height_one(&mut state, &validators, &metrics);
+
+    let mut inputs: Vec<_> = (0..MAX_PROPOSALS_PER_ROUND as u64)
+        .map(|filler_value| Input::Proposal(signed_proposal(source_proposer, 0, filler_value)))
+        .collect();
+    inputs.push(Input::Proposal(signed_proposal(
+        proposal_proposer,
+        1,
+        value,
+    )));
+    drive_into(&mut state, inputs, &metrics, &mut Captured::default());
+
+    // The source round is full and holds no polka for the value, so the proposal-message check
+    // would drop it, but it completes the matching proposal at round 1.
+    assert!(state.exceeds_per_round_cap(height, source_round, &Value::new(value).id()));
+    assert_admission_matches_handler(
+        &mut state,
+        &metrics,
+        proposed_value(source_proposer, 0, value),
+        true,
+    );
+}
+
+#[test]
+fn value_admission_admits_rounds_and_heights_without_entries() {
+    let validators: Vec<_> = make_validators([1, 1, 1])
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect();
+    let me = validators[0].address;
+    let proposer = validators[1].address;
+    let state = state_with_full_round(&validators, me, proposer, &Metrics::new());
+
+    let fresh = Value::new(MAX_PROPOSALS_PER_ROUND as u64 + 1).id();
+    let mut admission = state.value_admission();
+    assert!(!admission.admit(Height::new(1), Round::new(0), &fresh));
+    assert!(admission.admit(Height::new(1), Round::new(1), &fresh));
+    assert!(admission.admit(Height::new(2), Round::new(0), &fresh));
+}
+
+#[test]
+fn value_admission_admits_every_value_while_replaying_the_wal() {
+    let validators: Vec<_> = make_validators([1, 1, 1])
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect();
+    let me = validators[0].address;
+    let proposer = validators[1].address;
+    let mut state = state_with_full_round(&validators, me, proposer, &Metrics::new());
+
+    let height = Height::new(1);
+    let fresh = Value::new(MAX_PROPOSALS_PER_ROUND as u64 + 1).id();
+    let no_entries: [Input<TestContext>; 0] = [];
+    state.index_wal_entries(&no_entries);
+    assert!(state.value_admission().admit(height, Round::new(0), &fresh));
+
+    state.reset_entries_index();
+    assert!(!state.value_admission().admit(height, Round::new(0), &fresh));
+}
+
+#[test]
+fn start_round_admits_no_value_queued_for_the_height_past_a_full_round() {
+    let validators: Vec<_> = make_validators([1, 1, 1])
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect();
+    let me = validators[0].address;
+    let metrics = Metrics::new();
+    let mut state = make_state(&validators, me, ValuePayload::ProposalAndParts);
+    start_height_one(&mut state, &validators, &metrics);
+
+    // A proposed value, a proposal and a prevote for height 2 arrive while consensus is still at
+    // height 1, so they are queued and processed only after round 0 of height 2 has started.
+    let height = Height::new(2);
+    let round = Round::new(0);
+    let proposed = MAX_PROPOSALS_PER_ROUND as u64;
+    let in_proposal = proposed + 1;
+    let in_vote = proposed + 2;
+    let proposer = *state.get_proposer(height, round);
+    let mut cap = Captured::default();
+    drive_into(
+        &mut state,
+        vec![
+            Input::ProposedValue(
+                ProposedValue {
+                    height,
+                    round,
+                    valid_round: Round::Nil,
+                    proposer,
+                    value: Value::new(proposed),
+                    validity: Validity::Valid,
+                },
+                ValueOrigin::Consensus,
+            ),
+            Input::Proposal(SignedProposal::new(
+                Proposal::new(height, round, Value::new(in_proposal), Round::Nil, proposer),
+                Signature::test(),
+            )),
+            Input::Vote(SignedVote::new(
+                Vote::new_prevote(
+                    height,
+                    round,
+                    NilOrVal::Val(Value::new(in_vote).id()),
+                    proposer,
+                ),
+                Signature::test(),
+            )),
+            Input::StartHeight(
+                height,
+                ValidatorSet::new(validators.clone()),
+                None,
+                Default::default(),
+            ),
+        ],
+        &metrics,
+        &mut cap,
+    );
+
+    let (_, _, admission) = cap
+        .started_rounds
+        .iter()
+        .find(|(h, r, _)| (*h, *r) == (height, round))
+        .expect("round 0 of height 2 started");
+    let mut admission = admission.clone();
+    for value in 0..MAX_PROPOSALS_PER_ROUND as u64 {
+        assert!(admission.admit(height, round, &Value::new(value).id()));
+    }
+
+    // The round is now full in the snapshot, and queued inputs do not count, so none of the
+    // values they name gets past the cap.
+    for value in [proposed, in_proposal, in_vote] {
+        assert!(!admission.admit(height, round, &Value::new(value).id()));
+    }
 }
