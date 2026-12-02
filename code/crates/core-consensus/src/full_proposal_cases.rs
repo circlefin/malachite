@@ -1,10 +1,4 @@
-//! `FullProposalKeeper`: pairing application `ProposedValue`s (payload + validity) with signed
-//! `Proposal`s.
-//!
-//! Test layout:
-//! - **BASIC** — `pol_round` is always nil (`-1`). Covers same vs different rounds, same vs
-//!   different value ids, message order, and validity on the proposed value.
-//! - **POL** — at least one proposal uses a non-nil `pol_round` (proof-of-lock / L28-style mux).
+// `FullProposalKeeper` pairing cases, including proof-of-lock (`pol_round`) behavior.
 
 use futures::executor::block_on;
 use malachitebft_core_types::{Round, SignedProposal, Validity, ValueOrigin};
@@ -13,10 +7,8 @@ use malachitebft_test::utils::validators::make_validators;
 use malachitebft_test::{Address, Ed25519Signer, Proposal, Signature, Value};
 use malachitebft_test::{Height, TestContext};
 
-use arc_malachitebft_core_consensus::full_proposal::{
-    FullProposal, FullProposalKeeper, StoreProposalResult,
-};
-use arc_malachitebft_core_consensus::{Input, ProposedValue};
+use super::{FullProposal, FullProposalKeeper, StoreProposalResult, MAX_PROPOSALS_PER_ROUND};
+use crate::{Input, ProposedValue};
 
 fn signed_proposal_at(
     signer: &Ed25519Signer,
@@ -27,7 +19,9 @@ fn signed_proposal_at(
     address: Address,
 ) -> SignedProposal<TestContext> {
     let proposal = Proposal::new(height, round, value, pol_round, address);
-    block_on(signer.sign_proposal(proposal)).unwrap()
+    block_on(signer.sign_proposal(proposal))
+        .unwrap()
+        .expect("test signer never refuses")
 }
 
 /// Signed proposal at height 1.
@@ -760,6 +754,35 @@ fn store_proposal_reports_no_equivocation_against_a_value_only_entry() {
 }
 
 #[test]
+fn store_proposal_completing_a_value_only_entry_pairs_with_every_stored_proposal() {
+    let [(v, sk)] = make_validators([1]);
+    let signer = Ed25519Signer::new(sk);
+    let addr = v.address;
+
+    let mut keeper = FullProposalKeeper::<TestContext>::new();
+
+    // Two signed proposals and a value for a third id share the bucket.
+    let first = signed_proposal(&signer, addr, 0, 10, -1);
+    let second = signed_proposal(&signer, addr, 0, 20, -1);
+    let _ = keeper.store_proposal(first.clone(), false);
+    let _ = keeper.store_proposal(second.clone(), false);
+    keeper.store_value(&proposed_value(addr, 0, 30, Validity::Valid));
+
+    // A proposal for the third value completes its entry in place and pairs with both proposals.
+    let third = signed_proposal(&signer, addr, 0, 30, -1);
+    let (existing, conflicting) = match keeper.store_proposal(third.clone(), false) {
+        StoreProposalResult::StoredWithEquivocation {
+            existing,
+            conflicting,
+        } => (existing, conflicting),
+        other => panic!("expected a stored equivocation, got {other:?}"),
+    };
+    assert_eq!(existing, vec![first, second]);
+    assert_eq!(conflicting, third);
+    assert!(full_proposal_at(&keeper, 0, 30).is_some());
+}
+
+#[test]
 fn store_proposal_ignores_signature_variant_against_full_entry() {
     let [(v, sk)] = make_validators([1]);
     let signer = Ed25519Signer::new(sk);
@@ -839,6 +862,35 @@ fn store_proposal_caps_distinct_entries_per_round() {
 }
 
 #[test]
+fn matching_only_value_completes_proposal_without_growing_source_bucket() {
+    let [(v, sk)] = make_validators([1]);
+    let signer = Ed25519Signer::new(sk);
+    let addr = v.address;
+    let height = Height::new(1);
+    let source_round = Round::new(0);
+    let proposal_round = Round::new(1);
+    let value = MAX_PROPOSALS_PER_ROUND as u64;
+    let mut keeper = FullProposalKeeper::<TestContext>::new();
+
+    for source_value in 0..MAX_PROPOSALS_PER_ROUND as u64 {
+        let _ = keeper.store_proposal(signed_proposal(&signer, addr, 0, source_value, -1), false);
+    }
+    let _ = keeper.store_proposal(signed_proposal(&signer, addr, 1, value, 0), false);
+
+    keeper.store_value_in_matching_entries(&proposed_value(addr, 0, value, Validity::Valid));
+
+    let buckets = keeper
+        .entries_at(height)
+        .map(|((_, round), entries)| (*round, entries.len()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        buckets,
+        vec![(source_round, MAX_PROPOSALS_PER_ROUND), (proposal_round, 1),]
+    );
+    assert!(full_proposal_at(&keeper, 1, value).is_some());
+}
+
+#[test]
 fn mixed_entry_bucket_caps_third_distinct_proposal() {
     let [(v, sk)] = make_validators([1]);
     let signer = Ed25519Signer::new(sk);
@@ -847,8 +899,9 @@ fn mixed_entry_bucket_caps_third_distinct_proposal() {
     let mut keeper = FullProposalKeeper::<TestContext>::new();
 
     // Fill the bucket with one `ProposalOnly` and one `ValueOnly` entry (two distinct value ids).
+    let first = signed_proposal(&signer, addr, 0, 10, -1);
     assert!(matches!(
-        keeper.store_proposal(signed_proposal(&signer, addr, 0, 10, -1), false),
+        keeper.store_proposal(first.clone(), false),
         StoreProposalResult::Stored
     ));
     keeper.store_value(&proposed_value(addr, 0, 20, Validity::Valid));
@@ -860,11 +913,17 @@ fn mixed_entry_bucket_caps_third_distinct_proposal() {
     ));
 
     // A proposal matching the existing `ValueOnly(20)` upgrades it to `Full` for free — it does
-    // not append, so the cap does not reject it.
-    assert!(matches!(
-        keeper.store_proposal(signed_proposal(&signer, addr, 0, 20, -1), false),
-        StoreProposalResult::Stored
-    ));
+    // not append, so the cap does not reject it. It pairs with the proposal already stored.
+    let second = signed_proposal(&signer, addr, 0, 20, -1);
+    let (existing, conflicting) = match keeper.store_proposal(second.clone(), false) {
+        StoreProposalResult::StoredWithEquivocation {
+            existing,
+            conflicting,
+        } => (existing, conflicting),
+        other => panic!("expected a stored equivocation, got {other:?}"),
+    };
+    assert_eq!(existing, vec![first]);
+    assert_eq!(conflicting, second);
     assert!(full_proposal_at(&keeper, 0, 20).is_some());
     assert!(full_proposal_at(&keeper, 0, 30).is_none());
 }

@@ -155,7 +155,8 @@ where
                     vote_type,
                     self.validators[idx].address,
                 )))
-                .unwrap();
+                .unwrap()
+                .expect("test signer never refuses");
 
                 self.votes.push(vote);
             }
@@ -179,7 +180,8 @@ where
                     vote_type,
                     self.validators[idx].address,
                 )))
-                .unwrap();
+                .unwrap()
+                .expect("test signer never refuses");
 
                 self.votes.push(vote);
             }
@@ -198,7 +200,8 @@ where
                 vote_type,
                 self.validators[index].address,
             )))
-            .unwrap();
+            .unwrap()
+            .expect("test signer never refuses");
 
             self.votes.push(vote);
         }
@@ -252,7 +255,8 @@ where
                 vote_type,
                 self.validators[index].address,
             )))
-            .unwrap();
+            .unwrap()
+            .expect("test signer never refuses");
 
             self.votes.push(vote);
         }
@@ -270,7 +274,8 @@ where
                 vote_type,
                 self.validators[index].address,
             )))
-            .unwrap();
+            .unwrap()
+            .expect("test signer never refuses");
 
             self.votes.push(vote);
         }
@@ -288,7 +293,8 @@ where
                 vote_type,
                 self.validators[index].address,
             )))
-            .unwrap();
+            .unwrap()
+            .expect("test signer never refuses");
             vote.signature = Signature::test(); // Set an invalid signature
             self.votes.push(vote);
         }
@@ -306,7 +312,8 @@ where
             vote_type,
             validator.address,
         )))
-        .unwrap();
+        .unwrap()
+        .expect("test signer never refuses");
         self.votes.push(vote);
         self
     }
@@ -336,7 +343,8 @@ where
             vote_type,
             self.validators[claimed_index].address,
         )))
-        .unwrap();
+        .unwrap()
+        .expect("test signer never refuses");
 
         self.votes.push(vote);
         self

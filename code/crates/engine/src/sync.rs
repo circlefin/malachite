@@ -9,23 +9,24 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use bytesize::ByteSize;
 use derive_where::derive_where;
-use eyre::eyre;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use rand::{Rng, SeedableRng};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, error, info, warn, Instrument};
 
 use malachitebft_codec as codec;
-use malachitebft_core_consensus::util::bounded_queue::BoundedQueue;
+use malachitebft_core_consensus::util::bounded_queue::{BoundedQueue, PushRejection};
 use malachitebft_core_consensus::PeerId;
 use malachitebft_core_types::utils::height::DisplayRange;
 use malachitebft_core_types::ValueResponse as CoreValueResponse;
-use malachitebft_core_types::{Context, ExtendedCommitCertificate};
+use malachitebft_core_types::{Context, ExtendedCommitCertificate, Height, ValueId};
 use malachitebft_network::Channel;
 use malachitebft_sync::{
-    self as sync, HeightStartType, InboundFailureReason, InboundRequestId, OutboundRequestId,
-    RawDecidedValue, Request, Response, Resumable,
+    self as sync, InboundFailureReason, InboundRequestId, OutboundRequestId, RawDecidedValue,
+    Request, Response, Resumable,
 };
 
 use crate::consensus::{ConsensusMsg, ConsensusRef};
@@ -98,6 +99,21 @@ fn local_transient_retry_delay(attempt: u32) -> Duration {
 pub type SyncRef<Ctx> = ActorRef<Msg<Ctx>>;
 pub type SyncMsg<Ctx> = Msg<Ctx>;
 
+/// One peer's reported tip, resolved to a block hash — an element of the
+/// result of [`Msg::ProbePeerTips`].
+///
+/// The `value_id` is **unverified**: the caller corroborates across peers and
+/// verifies the certificate before trusting it.
+#[derive_where(Clone, Debug)]
+pub struct PeerTip<Ctx: Context> {
+    /// The peer that served the value.
+    pub peer: PeerId,
+    /// The height (the peer's advertised tip at probe time).
+    pub height: Ctx::Height,
+    /// The block hash, read from the fetched value's `certificate.value_id`.
+    pub value_id: ValueId<Ctx>,
+}
+
 #[derive_where(Clone, Debug)]
 pub struct RawDecidedBlock<Ctx: Context> {
     pub height: Ctx::Height,
@@ -141,7 +157,157 @@ impl InboundRequest {
 /// Pending inbound sync requests keyed by request id.
 pub type InboundRequests = HashMap<InboundRequestId, InboundRequest>;
 
-#[derive_where(Clone, Debug)]
+/// One in-flight request belonging to a [`Msg::ProbePeerTips`] query. Tracked
+/// separately from [`InflightRequests`] so it never touches the sync state
+/// machine, peer scoring, or buffering.
+struct AppFetch<H> {
+    /// The query this request belongs to.
+    query_id: u64,
+    /// The peer the request was sent to.
+    peer: PeerId,
+    /// The height that was requested (used to reject mismatched responses).
+    height: H,
+}
+
+/// In-flight application-initiated fetches, keyed by outbound request id.
+type AppFetches<H> = HashMap<OutboundRequestId, AppFetch<H>>;
+
+/// An in-progress [`Msg::ProbePeerTips`] query: a fan-out of per-peer fetches
+/// that completes (replies once) when every fired request has resolved.
+struct AppQuery<T> {
+    /// Channel to deliver the aggregated result to the application.
+    reply: oneshot::Sender<Vec<T>>,
+    /// Number of fired requests not yet resolved (response / failure / timeout).
+    outstanding: usize,
+    /// Results gathered so far (peers that returned a usable value).
+    collected: Vec<T>,
+}
+
+/// In-progress tip-probe queries, keyed by a monotonic query id.
+type AppQueries<T> = HashMap<u64, AppQuery<T>>;
+
+/// State for application-initiated tip probes ([`Msg::ProbePeerTips`]): the
+/// in-flight per-peer fetches, the queries that aggregate them, and the
+/// query-id allocator.
+struct TipProbes<H, T> {
+    /// In-flight per-peer fetches, keyed by outbound request id.
+    inflight: AppFetches<H>,
+    /// In-progress queries (each a fan-out of `inflight` requests), keyed by query id.
+    queries: AppQueries<T>,
+    /// Monotonic id allocator for `queries`.
+    next_query_id: u64,
+}
+
+impl<H, T> TipProbes<H, T> {
+    fn new() -> Self {
+        Self {
+            inflight: HashMap::new(),
+            queries: HashMap::new(),
+            next_query_id: 0,
+        }
+    }
+
+    /// Allocate the next query id.
+    fn alloc_query_id(&mut self) -> u64 {
+        let id = self.next_query_id;
+        self.next_query_id = self.next_query_id.wrapping_add(1);
+        id
+    }
+
+    /// Register a fired per-peer fetch under its query.
+    fn insert_fetch(&mut self, request_id: OutboundRequestId, fetch: AppFetch<H>) {
+        self.inflight.insert(request_id, fetch);
+    }
+
+    /// Register a query once all its per-peer fetches have been fired. If none
+    /// were fired, deliver the empty reply immediately.
+    fn register_query(
+        &mut self,
+        query_id: u64,
+        reply: oneshot::Sender<Vec<T>>,
+        outstanding: usize,
+    ) {
+        if outstanding == 0 {
+            let _ = reply.send(Vec::new());
+        } else {
+            self.queries.insert(
+                query_id,
+                AppQuery {
+                    reply,
+                    outstanding,
+                    collected: Vec::new(),
+                },
+            );
+        }
+    }
+
+    /// Remove and return the in-flight fetch for `request_id`, if it is one.
+    fn take_fetch(&mut self, request_id: &OutboundRequestId) -> Option<AppFetch<H>> {
+        self.inflight.remove(request_id)
+    }
+
+    /// Record one resolved request: store the result (if any) and, once every
+    /// fired request has resolved, remove the query and deliver the reply.
+    fn record(&mut self, query_id: u64, result: Option<T>) {
+        let done = if let Some(query) = self.queries.get_mut(&query_id) {
+            if let Some(result) = result {
+                query.collected.push(result);
+            }
+            query.outstanding = query.outstanding.saturating_sub(1);
+            query.outstanding == 0
+        } else {
+            false
+        };
+
+        if done {
+            if let Some(query) = self.queries.remove(&query_id) {
+                let _ = query.reply.send(query.collected);
+            }
+        }
+    }
+
+    /// Resolve a fetch that contributed nothing (failure or timeout). Returns
+    /// the peer it was routed to, or `None` if `request_id` was not an app fetch.
+    fn resolve_failed(&mut self, request_id: &OutboundRequestId) -> Option<PeerId> {
+        let fetch = self.take_fetch(request_id)?;
+        let peer = fetch.peer;
+        self.record(fetch.query_id, None);
+        Some(peer)
+    }
+
+    /// Resolve every fetch routed to a disconnected peer (each contributes
+    /// nothing) and return their request ids so the caller can cancel timers.
+    fn resolve_peer(&mut self, peer: PeerId) -> Vec<OutboundRequestId> {
+        let request_ids: Vec<OutboundRequestId> = self
+            .inflight
+            .iter()
+            .filter(|(_, fetch)| fetch.peer == peer)
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+
+        for request_id in &request_ids {
+            if let Some(fetch) = self.inflight.remove(request_id) {
+                self.record(fetch.query_id, None);
+            }
+        }
+
+        request_ids
+    }
+}
+
+fn tip_probe_target<H: Copy + Eq>(
+    peer: PeerId,
+    tip_height: H,
+    zero_height: H,
+) -> Option<(PeerId, H)> {
+    (tip_height != zero_height).then_some((peer, tip_height))
+}
+
+fn filter_tip_probe_response<H: Eq, T>(expected_height: H, response: Option<(H, T)>) -> Option<T> {
+    response.and_then(|(height, result)| (height == expected_height).then_some(result))
+}
+
+#[derive_where(Debug)]
 pub enum Msg<Ctx: Context> {
     /// Internal tick
     Tick,
@@ -149,16 +315,19 @@ pub enum Msg<Ctx: Context> {
     /// Internal periodic trigger for a value-sync request pass
     RetrySync,
 
+    /// Internal: broadcast a status update once the history-min-height has been
+    /// fetched from the host (emitted by the `BroadcastStatus` effect via
+    /// `call_and_forward`, off the actor loop).
+    DoBroadcastStatus(Ctx::Height, Ctx::Height),
+
     /// Receive an even from gossip layer
     NetworkEvent(NetworkEvent<Ctx>),
 
     /// Consensus has decided on a value at the given height
     Decided(Ctx::Height),
 
-    /// Consensus has (re)started a new height.
-    ///
-    /// The second argument indicates whether this is a restart or not.
-    StartedHeight(Ctx::Height, HeightStartType),
+    /// Consensus has started a new height.
+    StartedHeight(Ctx::Height),
 
     /// Host has a response for the blocks request
     GotDecidedValues(
@@ -184,6 +353,18 @@ pub enum Msg<Ctx: Context> {
     /// Fires regardless of [`Params::status_update_interval`] so the keyed
     /// limiter's per-peer state stays bounded in `Eager` status-update mode.
     PruneInboundRateLimiter,
+
+    /// Application request (pre-consensus tip probe): fetch each peer's decided
+    /// value at its advertised tip, read the block hash, and reply once with the
+    /// collected `(peer, height, value_id)` list. Peers that don't return a
+    /// usable value are omitted; corroboration and certificate verification are
+    /// the caller's responsibility.
+    ///
+    /// Responses are diverted in the `SyncResponse` handler so they never enter
+    /// the sync state machine.
+    ProbePeerTips {
+        reply: oneshot::Sender<Vec<PeerTip<Ctx>>>,
+    },
 }
 
 impl<Ctx: Context> From<NetworkEvent<Ctx>> for Msg<Ctx> {
@@ -279,6 +460,11 @@ pub struct State<Ctx: Context> {
     /// Pending inbound requests and the peer that issued each.
     inbound: InboundRequests,
 
+    /// Application-initiated tip probes (pre-consensus). Kept separate from
+    /// `inflight` so their responses are diverted before the sync state machine
+    /// and never buffered.
+    app_probes: TipProbes<Ctx::Height, PeerTip<Ctx>>,
+
     /// Queue of sync value responses for heights ahead of consensus
     sync_queue: SyncQueue<Ctx>,
 
@@ -314,12 +500,13 @@ struct HandlerState<'a, Ctx: Context> {
     sync_queue: &'a mut SyncQueue<Ctx>,
     /// The current consensus height according to the last processed input.
     consensus_height: Ctx::Height,
-    /// Lowest height this node will serve.
-    history_min_height: Ctx::Height,
     /// Admission-permits handle (concurrent + pending capacity).
     inbound_admission_permits: Arc<Semaphore>,
     /// Execution-permits handle (concurrent capacity), acquired inside spawned tasks.
     inbound_execution_permits: Arc<Semaphore>,
+    /// Last history floor known to the sync state. Used when a status broadcast
+    /// cannot wait for a fresh host fetch.
+    history_min_height: Ctx::Height,
 }
 
 #[allow(dead_code)]
@@ -408,37 +595,23 @@ where
             inbound: &mut state.inbound,
             sync_queue: &mut state.sync_queue,
             consensus_height: state.sync.consensus_height,
-            history_min_height: state.sync.history_min_height,
             inbound_admission_permits: state.inbound_admission_permits.clone(),
             inbound_execution_permits: state.inbound_execution_permits.clone(),
+            history_min_height: state.sync.history_min_height,
         };
 
-        let result = async {
-            malachitebft_sync::process!(
-                input: input,
-                state: &mut state.sync,
-                metrics: &self.metrics,
-                with: effect => {
-                    self.handle_effect(
-                        myself,
-                        &mut handler_state,
-                        effect,
-                    ).await
-                }
-            )
-        }
-        .await;
-
-        state.sync.history_min_height = handler_state.history_min_height;
-
-        result
-    }
-
-    async fn get_history_min_height(&self) -> Result<Ctx::Height, ActorProcessingErr> {
-        ractor::call!(self.host, |reply_to| HostMsg::GetHistoryMinHeight {
-            reply_to
-        })
-        .map_err(|e| eyre!("Failed to get earliest history height: {e:?}").into())
+        malachitebft_sync::process!(
+            input: input,
+            state: &mut state.sync,
+            metrics: &self.metrics,
+            with: effect => {
+                self.handle_effect(
+                    myself,
+                    &mut handler_state,
+                    effect,
+                ).await
+            }
+        )
     }
 
     /// Release a pending inbound request: abort its in-flight host call, cancel
@@ -486,37 +659,58 @@ where
 
         match effect {
             Effect::BroadcastStatus(height, r) => {
-                let history_min_height = match tokio::time::timeout(
-                    self.params.request_timeout,
-                    self.get_history_min_height(),
-                )
-                .await
-                {
-                    Ok(Ok(history_min_height)) => history_min_height,
-                    Ok(Err(error)) => {
-                        warn!(
-                            ?error,
-                            "Failed to get earliest history height, broadcasting status with last known floor"
-                        );
-                        state.history_min_height
+                // Fetch the history-min-height off the actor loop; broadcast the
+                // status when it resolves (via `Msg::DoBroadcastStatus`). Keeping
+                // the fetch non-blocking avoids stalling on a slow host. Bound
+                // the wait so a silent host cannot leave a pending forward
+                // forever. If that fetch never forwards, broadcast with the last
+                // known floor so a one-shot status (no interval ticker) is not lost.
+                let history_min_height = state.history_min_height;
+                let sync = myself.clone();
+                match self.host.call_and_forward(
+                    |reply_to| HostMsg::GetHistoryMinHeight { reply_to },
+                    myself,
+                    move |fetched| Msg::DoBroadcastStatus(height, fetched),
+                    Some(self.params.request_timeout),
+                ) {
+                    Ok(handle) => {
+                        tokio::spawn(async move {
+                            let needs_fallback = match handle.await {
+                                Ok(ractor::rpc::CallResult::Success(Ok(()))) => false,
+                                Ok(outcome) => {
+                                    warn!(
+                                        ?outcome,
+                                        "History-min-height fetch did not produce a status broadcast"
+                                    );
+                                    true
+                                }
+                                Err(e) => {
+                                    warn!("History-min-height fetch task ended: {e}");
+                                    true
+                                }
+                            };
+                            if needs_fallback {
+                                if let Err(e) =
+                                    sync.cast(Msg::DoBroadcastStatus(height, history_min_height))
+                                {
+                                    warn!(
+                                        "Failed to broadcast status after history-min-height fetch failed: {e}"
+                                    );
+                                }
+                            }
+                        });
                     }
-                    Err(_) => {
-                        warn!(
-                            timeout = ?self.params.request_timeout,
-                            "Timed out getting earliest history height, broadcasting status with last known floor"
-                        );
-                        state.history_min_height
+                    Err(e) => {
+                        warn!("Failed to ask the host for history-min-height: {e}");
+                        if let Err(e) =
+                            myself.cast(Msg::DoBroadcastStatus(height, history_min_height))
+                        {
+                            warn!(
+                                "Failed to broadcast status after history-min-height fetch failed: {e}"
+                            );
+                        }
                     }
-                };
-
-                // Host fetches can complete after the serve floor has advanced.
-                // Never reopen a range that the host has already pruned.
-                state.history_min_height = max(state.history_min_height, history_min_height);
-
-                self.network.cast(NetworkMsg::BroadcastStatus(Status::new(
-                    height,
-                    state.history_min_height,
-                )))?;
+                }
 
                 Ok(r.resume_with(()))
             }
@@ -690,10 +884,16 @@ where
                 // The value is for a height ahead of consensus, buffer it for later processing when we reach that height.
                 Ordering::Greater => {
                     let buffered_value = BufferedValue::new(request_id.clone(), value);
-                    if state.sync_queue.push(height, buffered_value) {
-                        buffered.push(height);
-                    } else {
-                        warn!(%peer_id, %request_id, %height, "Failed to buffer sync response, queue is full");
+                    match state.sync_queue.push(height, buffered_value) {
+                        Ok(()) => buffered.push(height),
+                        Err(PushRejection::PerKeyFull) => warn!(
+                            %peer_id, %request_id, %height,
+                            "Failed to buffer sync response, per-height capacity reached"
+                        ),
+                        Err(PushRejection::QueueFull) => warn!(
+                            %peer_id, %request_id, %height,
+                            "Failed to buffer sync response, queue-height capacity reached"
+                        ),
                     }
                 }
 
@@ -750,6 +950,86 @@ where
                 state.sync.inbound_rate_limiter.retain_recent();
             }
 
+            // The history-min-height fetch from the `BroadcastStatus` effect has
+            // resolved; broadcast the status now.
+            Msg::DoBroadcastStatus(height, history_min_height) => {
+                // Host fetches can complete out of order. The serve floor only
+                // rises, so an older reply must not rewind it or we would
+                // accept a range already pruned.
+                state.sync.history_min_height =
+                    max(state.sync.history_min_height, history_min_height);
+                // A fetch started at an earlier tip can resolve after a later
+                // decision. Peers replace the stored status, so publish the
+                // highest tip known now.
+                let tip_height = max(height, state.sync.tip_height);
+                self.network.cast(NetworkMsg::BroadcastStatus(Status::new(
+                    tip_height,
+                    state.sync.history_min_height,
+                )))?;
+            }
+
+            Msg::ProbePeerTips { reply } => {
+                // Fan out a single-height value request to every peer at its own
+                // advertised tip. Requests go into `app_probes` (not
+                // `state.inflight`) so their responses are diverted in the
+                // `SyncResponse` handler instead of entering the sync state
+                // machine. Peers at genesis (tip 0) are skipped.
+                let targets: Vec<(PeerId, Ctx::Height)> = state
+                    .sync
+                    .peers
+                    .values()
+                    .filter_map(|s| tip_probe_target(s.peer_id, s.tip_height, Ctx::Height::ZERO))
+                    .collect();
+
+                let query_id = state.app_probes.alloc_query_id();
+
+                let mut outstanding = 0usize;
+
+                // Fan out sequentially: each `call!` only registers the request
+                // with the network layer and returns its id, so the requests end
+                // up in flight concurrently. Per-request timers are armed here.
+                for (peer, height) in targets {
+                    let request = Request::ValueRequest(sync::ValueRequest::new(height..=height));
+
+                    let result = ractor::call!(self.network, |reply_to| {
+                        NetworkMsg::OutgoingRequest(peer, request.clone(), reply_to)
+                    });
+
+                    match result {
+                        Ok(request_id) => {
+                            let request_id = OutboundRequestId::new(request_id);
+
+                            state.timers.start_timer(
+                                Timeout::Request(request_id.clone()),
+                                self.params.request_timeout,
+                            );
+
+                            state.app_probes.insert_fetch(
+                                request_id,
+                                AppFetch {
+                                    query_id,
+                                    peer,
+                                    height,
+                                },
+                            );
+
+                            outstanding += 1;
+                        }
+                        Err(e) => {
+                            error!(%peer, %height, "Failed to send tip probe request: {e}");
+                        }
+                    }
+                }
+
+                if outstanding > 0 {
+                    info!(%query_id, outstanding, "Started tip probe query");
+                }
+
+                state
+                    .app_probes
+                    .register_query(query_id, reply, outstanding);
+            }
+
             Msg::NetworkEvent(NetworkEvent::PeerDisconnected(peer_id)) => {
                 info!(%peer_id, "Disconnected from peer");
 
@@ -773,6 +1053,12 @@ where
                         count = peer_request_ids.len(),
                         "Cleared in-flight requests for disconnected peer",
                     );
+                }
+
+                // Resolve any app-initiated fetches routed to this peer so their
+                // queries don't wait out the request timeout.
+                for request_id in state.app_probes.resolve_peer(peer_id) {
+                    state.timers.cancel(&Timeout::Request(request_id));
                 }
 
                 // Drop any pending inbound requests issued by this peer before
@@ -840,6 +1126,27 @@ where
                 // Cancel the timer associated with the request for which we just received a response
                 state.timers.cancel(&Timeout::Request(request_id.clone()));
 
+                // App-initiated tip probe fetch: divert the response to its query
+                // before the `state.inflight` lookup below (which drops unknown
+                // request ids), so it never enters the sync state machine.
+                if let Some(app) = state.app_probes.take_fetch(&request_id) {
+                    let response = response
+                        .and_then(|resp| match resp {
+                            Response::ValueResponse(v) => v.values.into_iter().next(),
+                        })
+                        .map(|value| (value.certificate.height, value));
+
+                    let result =
+                        filter_tip_probe_response(app.height, response).map(|value| PeerTip {
+                            peer: app.peer,
+                            height: app.height,
+                            value_id: value.certificate.value_id,
+                        });
+
+                    state.app_probes.record(app.query_id, result);
+                    return Ok(());
+                }
+
                 // Remove the in-flight request
                 if state.inflight.remove(&request_id).is_none() {
                     debug!(%request_id, %peer, "Received response for unknown request");
@@ -881,6 +1188,13 @@ where
             Msg::NetworkEvent(NetworkEvent::SyncRequestFailed(request_id, peer, reason)) => {
                 state.timers.cancel(&Timeout::Request(request_id.clone()));
 
+                // App-initiated fetch failed at the transport level: resolve its
+                // slot in the query.
+                if state.app_probes.resolve_failed(&request_id).is_some() {
+                    debug!(%request_id, %peer, ?reason, "App tip probe request failed");
+                    return Ok(());
+                }
+
                 let Some(inflight) = state.inflight.remove(&request_id) else {
                     // Request was already cleaned up (e.g. by an earlier
                     // `PeerDisconnected` for the same peer, or by the response
@@ -913,15 +1227,9 @@ where
                 // Ignore other gossip events
             }
 
-            // (Re)Started a new height
-            Msg::StartedHeight(height, restart) => {
-                if restart.is_restart() {
-                    // Clear the sync queue
-                    state.sync_queue.clear();
-                    self.metrics.sync_queue_updated(0, 0);
-                }
-
-                self.process_input(&myself, state, sync::Input::StartedHeight(height, restart))
+            // Started a new height
+            Msg::StartedHeight(height) => {
+                self.process_input(&myself, state, sync::Input::StartedHeight(height))
                     .await?;
 
                 // Drain buffered sync responses for this height
@@ -1063,7 +1371,9 @@ where
 
                 match timeout {
                     Timeout::Request(request_id) => {
-                        if let Some(inflight) = state.inflight.remove(&request_id) {
+                        if let Some(peer) = state.app_probes.resolve_failed(&request_id) {
+                            debug!(%request_id, %peer, "App tip probe request timed out");
+                        } else if let Some(inflight) = state.inflight.remove(&request_id) {
                             self.process_input(
                                 &myself,
                                 state,
@@ -1308,6 +1618,7 @@ where
             local_transient_attempts: HashMap::new(),
             inflight: HashMap::new(),
             inbound: HashMap::new(),
+            app_probes: TipProbes::new(),
             sync_queue: SyncQueue::new(queue_capacity, queue_capacity),
             status_update_mode,
             retry_ticker,
@@ -1357,60 +1668,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::marker::PhantomData;
-
     use malachitebft_test::codec::json::JsonCodec;
     use malachitebft_test::TestContext;
 
     use super::*;
-    use tokio::sync::oneshot;
-
-    struct IgnoreActor<Msg> {
-        _marker: PhantomData<fn(Msg)>,
-    }
-
-    #[async_trait]
-    impl<Msg> Actor for IgnoreActor<Msg>
-    where
-        Msg: ractor::Message,
-    {
-        type Msg = Msg;
-        type State = ();
-        type Arguments = ();
-
-        async fn pre_start(
-            &self,
-            _myself: ActorRef<Msg>,
-            _args: (),
-        ) -> Result<(), ActorProcessingErr> {
-            Ok(())
-        }
-
-        async fn handle(
-            &self,
-            _myself: ActorRef<Msg>,
-            _msg: Msg,
-            _state: &mut (),
-        ) -> Result<(), ActorProcessingErr> {
-            Ok(())
-        }
-    }
-
-    async fn spawn_ignore_actor<Msg>() -> ActorRef<Msg>
-    where
-        Msg: ractor::Message,
-    {
-        IgnoreActor::<Msg>::spawn(
-            None,
-            IgnoreActor {
-                _marker: PhantomData,
-            },
-            (),
-        )
-        .await
-        .unwrap()
-        .0
-    }
+    use crate::util::test_actors::spawn_ignore_actor;
+    use tokio::sync::oneshot::error::TryRecvError;
 
     struct RetryObserver;
 
@@ -1444,6 +1707,29 @@ mod tests {
         }
     }
 
+    type TestTipProbes = TipProbes<u64, &'static str>;
+
+    fn register_query(
+        probes: &mut TestTipProbes,
+        outstanding: usize,
+    ) -> (u64, oneshot::Receiver<Vec<&'static str>>) {
+        let query_id = probes.alloc_query_id();
+        let (reply, receiver) = oneshot::channel();
+        probes.register_query(query_id, reply, outstanding);
+        (query_id, receiver)
+    }
+
+    fn insert_fetch(probes: &mut TestTipProbes, request_id: &str, query_id: u64, peer: PeerId) {
+        probes.insert_fetch(
+            OutboundRequestId::new(request_id),
+            AppFetch {
+                query_id,
+                peer,
+                height: 1,
+            },
+        );
+    }
+
     type TestSyncQueue = BoundedQueue<u64, BufferedValue<&'static str>>;
 
     /// One peer served the range twice because a no-blame retry selected it again.
@@ -1451,14 +1737,18 @@ mod tests {
         let mut queue = TestSyncQueue::new(16, 16);
 
         for height in [12, 13] {
-            assert!(queue.push(
-                height,
-                BufferedValue::new(OutboundRequestId::new("original"), "original"),
-            ));
-            assert!(queue.push(
-                height,
-                BufferedValue::new(OutboundRequestId::new("retry"), "retry"),
-            ));
+            queue
+                .push(
+                    height,
+                    BufferedValue::new(OutboundRequestId::new("original"), "original"),
+                )
+                .unwrap();
+            queue
+                .push(
+                    height,
+                    BufferedValue::new(OutboundRequestId::new("retry"), "retry"),
+                )
+                .unwrap();
         }
 
         queue
@@ -1491,6 +1781,15 @@ mod tests {
     }
 
     #[test]
+    fn tip_probe_query_ids_are_monotonic() {
+        let mut probes = TestTipProbes::new();
+
+        assert_eq!(probes.alloc_query_id(), 0);
+        assert_eq!(probes.alloc_query_id(), 1);
+        assert_eq!(probes.alloc_query_id(), 2);
+    }
+
+    #[test]
     fn sync_queue_capacity_covers_read_ahead_ranges() {
         for parallel_requests in 0..=8 {
             for batch_size in 0..=8 {
@@ -1510,6 +1809,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tip_probe_record_delivers_after_all_successes_resolve() {
+        let mut probes = TestTipProbes::new();
+        let (query_id, mut receiver) = register_query(&mut probes, 2);
+
+        probes.record(query_id, Some("first"));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+
+        probes.record(query_id, Some("second"));
+        assert_eq!(receiver.try_recv(), Ok(vec!["first", "second"]));
+        assert!(!probes.queries.contains_key(&query_id));
+
+        probes.record(query_id, Some("late"));
+        assert!(!probes.queries.contains_key(&query_id));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Closed));
+    }
+
+    #[test]
+    fn tip_probe_record_delivers_after_success_and_failure_resolve() {
+        let mut probes = TestTipProbes::new();
+        let (query_id, mut receiver) = register_query(&mut probes, 2);
+
+        probes.record(query_id, Some("success"));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+
+        probes.record(query_id, None);
+        assert_eq!(receiver.try_recv(), Ok(vec!["success"]));
+        assert!(!probes.queries.contains_key(&query_id));
+    }
+
+    #[test]
+    fn tip_probe_all_timeouts_deliver_empty_reply() {
+        let mut probes = TestTipProbes::new();
+        let peer_a = PeerId::random();
+        let peer_b = PeerId::random();
+        let (query_id, mut receiver) = register_query(&mut probes, 2);
+        let request_a = OutboundRequestId::new("a");
+        let request_b = OutboundRequestId::new("b");
+
+        insert_fetch(&mut probes, "a", query_id, peer_a);
+        insert_fetch(&mut probes, "b", query_id, peer_b);
+
+        assert_eq!(probes.resolve_failed(&request_a), Some(peer_a));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(probes.resolve_failed(&request_b), Some(peer_b));
+        assert_eq!(receiver.try_recv(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn tip_probe_disconnect_resolves_peer_fetches_and_returns_request_ids() {
+        let mut probes = TestTipProbes::new();
+        let disconnected_peer = PeerId::random();
+        let connected_peer = PeerId::random();
+        let (query_id, mut receiver) = register_query(&mut probes, 3);
+        let request_a = OutboundRequestId::new("a");
+        let request_b = OutboundRequestId::new("b");
+        let request_c = OutboundRequestId::new("c");
+
+        insert_fetch(&mut probes, "a", query_id, disconnected_peer);
+        insert_fetch(&mut probes, "b", query_id, disconnected_peer);
+        insert_fetch(&mut probes, "c", query_id, connected_peer);
+
+        let mut resolved = probes.resolve_peer(disconnected_peer);
+        resolved.sort();
+
+        assert_eq!(resolved, vec![request_a, request_b]);
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(probes.inflight.len(), 1);
+        assert!(probes.inflight.contains_key(&request_c));
+
+        let fetch = probes.take_fetch(&request_c).unwrap();
+        probes.record(fetch.query_id, Some("connected"));
+        assert_eq!(receiver.try_recv(), Ok(vec!["connected"]));
+    }
+
+    #[test]
+    fn tip_probe_all_sends_failed_delivers_empty_reply_immediately() {
+        let mut probes = TestTipProbes::new();
+        let (query_id, mut receiver) = register_query(&mut probes, 0);
+
+        assert_eq!(receiver.try_recv(), Ok(Vec::new()));
+        assert!(!probes.queries.contains_key(&query_id));
+    }
+
+    #[test]
+    fn tip_probe_target_skips_peer_at_genesis() {
+        let peer = PeerId::random();
+
+        assert_eq!(tip_probe_target(peer, 0, 0), None);
+        assert_eq!(tip_probe_target(peer, 7, 0), Some((peer, 7)));
+    }
+
+    #[test]
+    fn tip_probe_response_filters_mismatched_height() {
+        let mut probes = TestTipProbes::new();
+        let (query_id, mut receiver) = register_query(&mut probes, 1);
+        let result = filter_tip_probe_response(7, Some((8, "mismatched")));
+
+        assert_eq!(result, None);
+        probes.record(query_id, result);
+        assert_eq!(receiver.try_recv(), Ok(Vec::new()));
+
+        assert_eq!(
+            filter_tip_probe_response(7, Some((7, "matching"))),
+            Some("matching")
+        );
     }
 
     #[test]
@@ -1792,11 +2199,8 @@ mod tests {
         .await
         .unwrap();
 
-        sync.cast(Msg::StartedHeight(
-            malachitebft_test::Height::new(10),
-            sync::HeightStartType::Start,
-        ))
-        .unwrap();
+        sync.cast(Msg::StartedHeight(malachitebft_test::Height::new(10)))
+            .unwrap();
 
         let status = tokio::time::timeout(Duration::from_secs(2), status_rx)
             .await
@@ -1805,6 +2209,103 @@ mod tests {
 
         assert_eq!(status.tip_height, malachitebft_test::Height::new(9));
         assert_eq!(status.history_min_height, malachitebft_test::Height::new(0));
+
+        sync.stop(None);
+        network.stop(None);
+        host.stop(None);
+        consensus.stop(None);
+    }
+
+    struct RecordStatuses;
+
+    #[async_trait]
+    impl Actor for RecordStatuses {
+        type Msg = NetworkMsg<TestContext>;
+        type State = mpsc::UnboundedSender<Status<TestContext>>;
+        type Arguments = mpsc::UnboundedSender<Status<TestContext>>;
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            sender: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(sender)
+        }
+
+        async fn handle(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            msg: Self::Msg,
+            state: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            if let NetworkMsg::BroadcastStatus(status) = msg {
+                let _ = state.send(status);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn late_status_fallback_does_not_rewind_a_newer_tip() {
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel();
+        let network = RecordStatuses::spawn(None, RecordStatuses, status_tx)
+            .await
+            .unwrap()
+            .0;
+        let host = spawn_ignore_actor::<HostMsg<TestContext>>().await;
+        let consensus = spawn_ignore_actor::<ConsensusMsg<TestContext>>().await;
+
+        let sync = Sync::spawn(
+            TestContext::new(),
+            network.clone(),
+            host.clone(),
+            consensus.clone(),
+            Params {
+                status_update_interval: Duration::ZERO,
+                request_timeout: Duration::from_secs(30),
+            },
+            JsonCodec,
+            sync::Config::default(),
+            sync::Metrics::default(),
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap();
+
+        sync.cast(Msg::StartedHeight(malachitebft_test::Height::new(10)))
+            .unwrap();
+
+        let started = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+            .await
+            .expect("start did not broadcast a status")
+            .expect("status recorder dropped");
+        assert_eq!(started.tip_height, malachitebft_test::Height::new(9));
+
+        sync.cast(Msg::Decided(malachitebft_test::Height::new(10)))
+            .unwrap();
+
+        let decided = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+            .await
+            .expect("decision did not broadcast a status")
+            .expect("status recorder dropped");
+        assert_eq!(decided.tip_height, malachitebft_test::Height::new(10));
+
+        // A fetch started at the earlier tip resolves after the decision.
+        sync.cast(Msg::DoBroadcastStatus(
+            malachitebft_test::Height::new(9),
+            malachitebft_test::Height::new(0),
+        ))
+        .unwrap();
+
+        let late = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+            .await
+            .expect("late fallback did not broadcast a status")
+            .expect("status recorder dropped");
+        assert_eq!(
+            late.tip_height,
+            malachitebft_test::Height::new(10),
+            "a late history-min fetch must not replace a newer tip"
+        );
 
         sync.stop(None);
         network.stop(None);

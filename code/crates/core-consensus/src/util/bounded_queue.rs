@@ -3,6 +3,16 @@ use std::fmt::Display;
 
 use tracing::{debug, trace};
 
+/// Reason a [`BoundedQueue::push`] rejected a value, so callers can account for
+/// shed values by cause rather than collapsing both into a single boolean.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PushRejection {
+    /// The per-key capacity for the index was already reached.
+    PerKeyFull,
+    /// The queue is at capacity and the index is not nearer than the highest buffered index.
+    QueueFull,
+}
+
 /// A data structure that maintains a queue of values associated with monotonically increasing indices.
 ///
 /// # Type Parameters
@@ -31,9 +41,9 @@ where
 
     /// Push a value into the queue associated with the given index.
     ///
-    /// Returns `true` if the value was successfully added,
-    /// or `false` if the queue is full and the value could not be added.
-    pub fn push(&mut self, index: I, value: T) -> bool
+    /// Returns `Ok(())` if the value was stored, or `Err(`[`PushRejection`]`)` identifying
+    /// why the value could not be stored.
+    pub fn push(&mut self, index: I, value: T) -> Result<(), PushRejection>
     where
         I: Clone + Display + Ord,
     {
@@ -46,16 +56,16 @@ where
                     per_key_capacity = self.per_key_capacity,
                     "Per-key capacity reached, rejecting value"
                 );
-                return false;
+                return Err(PushRejection::PerKeyFull);
             }
             values.push(value);
-            return true;
+            return Ok(());
         }
 
         // If the index does not exist, check if we can add a new entry.
         if !self.is_full() {
             self.queue.insert(index, vec![value]);
-            return true;
+            return Ok(());
         }
 
         let queue_length = self.queue.len();
@@ -80,7 +90,7 @@ where
                 // Insert the new index with its value
                 self.queue.insert(index, vec![value]);
 
-                return true;
+                return Ok(());
             }
         }
 
@@ -91,7 +101,7 @@ where
             "Bounded queue is full, rejecting value"
         );
 
-        false
+        Err(PushRejection::QueueFull)
     }
 
     /// Combination of `shift` and `take` methods.
@@ -188,9 +198,9 @@ mod tests {
     fn push_within_capacity() {
         let mut queue = BoundedQueue::new(3, 1000);
 
-        assert!(queue.push(1, "value1"));
-        assert!(queue.push(2, "value2"));
-        assert!(queue.push(3, "value3"));
+        assert!(queue.push(1, "value1").is_ok());
+        assert!(queue.push(2, "value2").is_ok());
+        assert!(queue.push(3, "value3").is_ok());
 
         assert_eq!(queue.queue.len(), 3);
         assert_eq!(queue.queue.get(&1).unwrap(), &vec!["value1"]);
@@ -201,12 +211,12 @@ mod tests {
     #[test]
     fn push_to_existing_index() {
         let mut queue = BoundedQueue::new(2, 1000);
-        queue.push(10, "a");
+        let _ = queue.push(10, "a");
 
         // Push another value to the same index
         let result = queue.push(10, "b");
 
-        assert!(result);
+        assert!(result.is_ok());
         // The number of unique indices should not change
         assert_eq!(queue.queue.len(), 1);
         // The vector at the index should now contain both values
@@ -220,13 +230,14 @@ mod tests {
 
         // Push values up to the per-key capacity
         for i in 0..per_key_cap {
-            assert!(queue.push(10, i), "push #{i} should succeed");
+            assert!(queue.push(10, i).is_ok(), "push #{i} should succeed");
         }
         assert_eq!(queue.size(), per_key_cap);
 
         // The next push to the same key should be rejected
-        assert!(
-            !queue.push(10, 999),
+        assert_eq!(
+            queue.push(10, 999),
+            Err(PushRejection::PerKeyFull),
             "push beyond per-key capacity should fail"
         );
         assert_eq!(
@@ -241,14 +252,14 @@ mod tests {
         let mut queue = BoundedQueue::new(5, 2);
 
         // Fill key 10 to per-key capacity
-        assert!(queue.push(10, "a"));
-        assert!(queue.push(10, "b"));
-        assert!(!queue.push(10, "c"), "key 10 is full");
+        assert!(queue.push(10, "a").is_ok());
+        assert!(queue.push(10, "b").is_ok());
+        assert!(queue.push(10, "c").is_err(), "key 10 is full");
 
         // Key 20 should still accept values independently
-        assert!(queue.push(20, "x"));
-        assert!(queue.push(20, "y"));
-        assert!(!queue.push(20, "z"), "key 20 is full");
+        assert!(queue.push(20, "x").is_ok());
+        assert!(queue.push(20, "y").is_ok());
+        assert!(queue.push(20, "z").is_err(), "key 20 is full");
 
         assert_eq!(queue.size(), 4);
         assert_eq!(queue.len(), 2);
@@ -259,16 +270,16 @@ mod tests {
         // 2 keys max, 3 values per key
         let mut queue = BoundedQueue::new(2, 3);
 
-        queue.push(10, "a");
-        queue.push(10, "b");
-        queue.push(20, "c");
+        let _ = queue.push(10, "a");
+        let _ = queue.push(10, "b");
+        let _ = queue.push(20, "c");
 
         // Queue is full (2 keys). New key rejected.
-        assert!(!queue.push(30, "d"));
+        assert_eq!(queue.push(30, "d"), Err(PushRejection::QueueFull));
 
         // But existing keys can still accept values up to per-key limit.
-        assert!(queue.push(10, "e")); // 3rd value for key 10
-        assert!(!queue.push(10, "f")); // 4th value — rejected by per-key limit
+        assert!(queue.push(10, "e").is_ok()); // 3rd value for key 10
+        assert_eq!(queue.push(10, "f"), Err(PushRejection::PerKeyFull)); // 4th value — rejected by per-key limit
 
         assert_eq!(queue.size(), 4); // a, b, e for key 10 + c for key 20
     }
@@ -276,8 +287,8 @@ mod tests {
     #[test]
     fn push_to_full_queue_fails_for_new_index() {
         let mut queue = BoundedQueue::new(2, 1000);
-        queue.push(10, "a");
-        queue.push(20, "b");
+        let _ = queue.push(10, "a");
+        let _ = queue.push(20, "b");
 
         // Assert queue is full
         assert_eq!(queue.queue.len(), queue.capacity);
@@ -285,7 +296,11 @@ mod tests {
         // Try to push a new index to a full queue
         let result = queue.push(30, "c");
 
-        assert!(!result, "Push should fail when capacity is reached");
+        assert_eq!(
+            result,
+            Err(PushRejection::QueueFull),
+            "Push should fail when capacity is reached"
+        );
         assert_eq!(queue.queue.len(), 2, "Queue length should not change");
         assert!(
             !queue.queue.contains_key(&30),
@@ -296,8 +311,8 @@ mod tests {
     #[test]
     fn push_to_full_queue_succeeds_for_existing_index() {
         let mut queue = BoundedQueue::new(2, 1000);
-        queue.push(10, "a");
-        queue.push(20, "b");
+        let _ = queue.push(10, "a");
+        let _ = queue.push(20, "b");
 
         // Assert queue is full
         assert_eq!(queue.queue.len(), queue.capacity);
@@ -305,7 +320,7 @@ mod tests {
         // Push to an existing index on a full queue
         let result = queue.push(10, "c");
 
-        assert!(result, "Push should succeed for an existing index");
+        assert!(result.is_ok(), "Push should succeed for an existing index");
         assert_eq!(
             queue.queue.len(),
             2,
@@ -323,16 +338,16 @@ mod tests {
         let mut queue = BoundedQueue::new(0, 1000);
         let result = queue.push(1, "a");
 
-        assert!(!result);
+        assert_eq!(result, Err(PushRejection::QueueFull));
         assert!(queue.queue.is_empty());
     }
 
     #[test]
     fn take_existing_index() {
         let mut queue = BoundedQueue::new(3, 1000);
-        queue.push(10, "a");
-        queue.push(10, "b");
-        queue.push(20, "c");
+        let _ = queue.push(10, "a");
+        let _ = queue.push(10, "b");
+        let _ = queue.push(20, "c");
 
         // Take the values for index 10
         let taken_values: Vec<&str> = queue.take(&10).collect();
@@ -356,7 +371,7 @@ mod tests {
     #[test]
     fn take_non_existent_index() {
         let mut queue = BoundedQueue::new(3, 1000);
-        queue.push(10, "a");
+        let _ = queue.push(10, "a");
 
         // Take a non-existent index
         let taken_values: Vec<&str> = queue.take(&99).collect();
@@ -375,10 +390,10 @@ mod tests {
     #[test]
     fn shift_removes_older_entries() {
         let mut queue = BoundedQueue::new(5, 1000);
-        queue.push(10, 1);
-        queue.push(20, 2);
-        queue.push(30, 3);
-        queue.push(40, 4);
+        let _ = queue.push(10, 1);
+        let _ = queue.push(20, 2);
+        let _ = queue.push(30, 3);
+        let _ = queue.push(40, 4);
 
         // Shift to remove all indices less than 30
         queue.shift(&30);
@@ -393,8 +408,8 @@ mod tests {
     #[test]
     fn shift_all_and_none() {
         let mut queue = BoundedQueue::new(5, 1000);
-        queue.push(10, 1);
-        queue.push(20, 2);
+        let _ = queue.push(10, 1);
+        let _ = queue.push(20, 2);
 
         // Act: Shift with an index greater than all keys
         queue.shift(&30);
@@ -402,8 +417,8 @@ mod tests {
         assert!(queue.queue.is_empty());
 
         // Arrange again
-        queue.push(10, 1);
-        queue.push(20, 2);
+        let _ = queue.push(10, 1);
+        let _ = queue.push(20, 2);
 
         // Act: Shift with an index smaller than all keys
         queue.shift(&5);
@@ -424,11 +439,11 @@ mod tests {
     #[test]
     fn shift_and_take_removes_older_and_takes_target() {
         let mut queue = BoundedQueue::new(5, 1000);
-        queue.push(1, "value1");
-        queue.push(2, "value2a");
-        queue.push(2, "value2b");
-        queue.push(3, "value3");
-        queue.push(4, "value4");
+        let _ = queue.push(1, "value1");
+        let _ = queue.push(2, "value2a");
+        let _ = queue.push(2, "value2b");
+        let _ = queue.push(3, "value3");
+        let _ = queue.push(4, "value4");
 
         // Shift removes keys < 2 (i.e., key 1), then takes values from key 2
         let values: Vec<_> = queue.shift_and_take(&2).collect();
@@ -444,9 +459,9 @@ mod tests {
     #[test]
     fn shift_and_take_with_non_existent_target() {
         let mut queue = BoundedQueue::new(5, 1000);
-        queue.push(1, "value1");
-        queue.push(3, "value3");
-        queue.push(5, "value5");
+        let _ = queue.push(1, "value1");
+        let _ = queue.push(3, "value3");
+        let _ = queue.push(5, "value5");
 
         // Shift removes keys < 4 (i.e., 1 and 3), then takes from non-existent key 4
         let values: Vec<_> = queue.shift_and_take(&4).collect();
@@ -464,22 +479,22 @@ mod tests {
     #[test]
     fn clone_trait() {
         let mut queue = BoundedQueue::new(3, 1000);
-        queue.push(1, "value1");
-        queue.push(2, "value2");
+        let _ = queue.push(1, "value1");
+        let _ = queue.push(2, "value2");
 
         let cloned_queue = queue.clone();
 
         assert_eq!(queue.capacity, cloned_queue.capacity);
         assert_eq!(queue.queue, cloned_queue.queue);
         // Ensure it's a deep clone by modifying one and checking the other
-        queue.push(1, "another_value");
+        let _ = queue.push(1, "another_value");
         assert_ne!(queue.queue, cloned_queue.queue);
     }
 
     #[test]
     fn debug_trait() {
         let mut queue = BoundedQueue::new(2, 1000);
-        queue.push(1, "value1");
+        let _ = queue.push(1, "value1");
 
         let debug_str = format!("{queue:?}");
         assert!(debug_str.contains("BoundedQueue"));
@@ -492,9 +507,9 @@ mod tests {
         // Test with different index and value types to ensure generics work
         let mut queue: BoundedQueue<String, i32> = BoundedQueue::new(3, 1000);
 
-        assert!(queue.push("key1".to_string(), 100));
-        assert!(queue.push("key2".to_string(), 200));
-        assert!(queue.push("key1".to_string(), 150));
+        assert!(queue.push("key1".to_string(), 100).is_ok());
+        assert!(queue.push("key2".to_string(), 200).is_ok());
+        assert!(queue.push("key1".to_string(), 150).is_ok());
 
         let values: Vec<_> = queue.take(&"key1".to_string()).collect();
         assert_eq!(values, vec![100, 150]);
@@ -505,10 +520,10 @@ mod tests {
         let mut queue = BoundedQueue::new(5, 1000);
 
         // Insert in non-sequential order
-        queue.push(3, "value3");
-        queue.push(1, "value1");
-        queue.push(4, "value4");
-        queue.push(2, "value2");
+        let _ = queue.push(3, "value3");
+        let _ = queue.push(1, "value1");
+        let _ = queue.push(4, "value4");
+        let _ = queue.push(2, "value2");
 
         // BTreeMap should maintain key order
         let keys: Vec<_> = queue.queue.keys().cloned().collect();
@@ -519,15 +534,16 @@ mod tests {
     fn edge_case_single_capacity() {
         let mut queue = BoundedQueue::new(1, 1000);
 
-        assert!(queue.push(1, "value1"));
+        assert!(queue.push(1, "value1").is_ok());
 
         assert!(
-            queue.push(1, "value1_again"),
+            queue.push(1, "value1_again").is_ok(),
             "Should succeed on existing index"
         );
 
-        assert!(
-            !queue.push(2, "value2"),
+        assert_eq!(
+            queue.push(2, "value2"),
+            Err(PushRejection::QueueFull),
             "Should fail on new index when full"
         );
 
@@ -541,10 +557,10 @@ mod tests {
         let mut queue = BoundedQueue::new(4, 1000);
 
         // Initial setup
-        queue.push(1, "a");
-        queue.push(2, "b");
-        queue.push(3, "c");
-        queue.push(4, "d");
+        let _ = queue.push(1, "a");
+        let _ = queue.push(2, "b");
+        let _ = queue.push(3, "c");
+        let _ = queue.push(4, "d");
         assert_eq!(queue.queue.len(), 4);
 
         // Shift and verify
@@ -560,13 +576,13 @@ mod tests {
         assert!(!queue.queue.contains_key(&3));
 
         // Add more values, filling capacity
-        assert!(queue.push(5, "e"));
-        assert!(queue.push(6, "f"));
-        assert!(queue.push(7, "g"));
+        assert!(queue.push(5, "e").is_ok());
+        assert!(queue.push(6, "f").is_ok());
+        assert!(queue.push(7, "g").is_ok());
         assert_eq!(queue.queue.len(), 4);
 
         // This should fail - at capacity and 8 is greater than 7
-        assert!(!queue.push(8, "h"));
+        assert_eq!(queue.push(8, "h"), Err(PushRejection::QueueFull));
 
         // Final verification
         let keys: Vec<_> = queue.queue.keys().cloned().collect();
@@ -576,8 +592,8 @@ mod tests {
     #[test]
     fn push_out_of_order_to_full_queue() {
         let mut queue = BoundedQueue::new(2, 1000);
-        queue.push(10, "a");
-        queue.push(30, "b");
+        let _ = queue.push(10, "a");
+        let _ = queue.push(30, "b");
 
         // Assert queue is full
         assert_eq!(queue.queue.len(), queue.capacity);
@@ -585,7 +601,7 @@ mod tests {
         // Try to push a new index to a full queue
         let result = queue.push(20, "c");
 
-        assert!(result, "Push should succeed");
+        assert!(result.is_ok(), "Push should succeed");
         assert_eq!(queue.queue.len(), 2, "Queue length should not change");
 
         assert!(
@@ -602,10 +618,10 @@ mod tests {
     #[test]
     fn retain_removes_matching_values() {
         let mut queue = BoundedQueue::new(5, 1000);
-        queue.push(10, "a");
-        queue.push(10, "b");
-        queue.push(20, "c");
-        queue.push(30, "d");
+        let _ = queue.push(10, "a");
+        let _ = queue.push(10, "b");
+        let _ = queue.push(20, "c");
+        let _ = queue.push(30, "d");
 
         // Remove all values that are "a" or "c"
         let removed = queue.retain(|_, v| *v != "a" && *v != "c");
@@ -623,8 +639,8 @@ mod tests {
     #[test]
     fn retain_removes_all_values() {
         let mut queue = BoundedQueue::new(5, 1000);
-        queue.push(10, "a");
-        queue.push(20, "b");
+        let _ = queue.push(10, "a");
+        let _ = queue.push(20, "b");
 
         let removed = queue.retain(|_, _| false);
 
@@ -635,8 +651,8 @@ mod tests {
     #[test]
     fn retain_keeps_all_values() {
         let mut queue = BoundedQueue::new(5, 1000);
-        queue.push(10, "a");
-        queue.push(20, "b");
+        let _ = queue.push(10, "a");
+        let _ = queue.push(20, "b");
 
         let removed = queue.retain(|_, _| true);
 
@@ -648,10 +664,10 @@ mod tests {
     #[test]
     fn retain_uses_index() {
         let mut queue = BoundedQueue::new(5, 1000);
-        queue.push(10, "a");
-        queue.push(10, "b");
-        queue.push(20, "c");
-        queue.push(30, "d");
+        let _ = queue.push(10, "a");
+        let _ = queue.push(10, "b");
+        let _ = queue.push(20, "c");
+        let _ = queue.push(30, "d");
 
         // Remove all values at index 10
         let removed = queue.retain(|index, _| *index != 10);
@@ -661,5 +677,23 @@ mod tests {
         assert!(queue.queue.contains_key(&20));
         assert!(queue.queue.contains_key(&30));
         assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn push_reports_per_key_full_cause() {
+        let mut queue = BoundedQueue::new(5, 2);
+        assert!(queue.push(10, "a").is_ok());
+        assert!(queue.push(10, "b").is_ok());
+
+        assert_eq!(queue.push(10, "c"), Err(PushRejection::PerKeyFull));
+    }
+
+    #[test]
+    fn push_reports_queue_full_cause() {
+        let mut queue = BoundedQueue::new(2, 1000);
+        assert!(queue.push(10, "a").is_ok());
+        assert!(queue.push(20, "b").is_ok());
+
+        assert_eq!(queue.push(30, "c"), Err(PushRejection::QueueFull));
     }
 }

@@ -109,7 +109,7 @@ where
                     error!("Failed to send WAL replay reply");
                 }
             } else {
-                // WAL is at different sequence, restart it
+                // WAL is at different sequence, reset it
                 // No entries to replay
                 let result = log.reset(sequence).map(|_| Vec::new()).map_err(Into::into);
 
@@ -305,6 +305,7 @@ fn wal_entry_type<Ctx: Context>(entry: &Input<Ctx>) -> &'static str {
         Input::ProposedValue(_, _) => "ProposedValue",
         Input::TimeoutElapsed(_) => "Timeout",
         Input::PolkaCertificate(_) => "PolkaCertificate",
+        Input::Abstained(..) => "Abstained",
         Input::StartHeight(..)
         | Input::Propose(..)
         | Input::RoundCertificate(..)

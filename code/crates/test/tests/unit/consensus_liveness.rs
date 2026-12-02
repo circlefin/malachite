@@ -1,9 +1,10 @@
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
+use rstest::rstest;
 use tokio::time::timeout;
 
 use arc_malachitebft_test::utils::validators::make_validators;
@@ -17,13 +18,13 @@ use malachitebft_engine::consensus::{Consensus, ConsensusMsg, ConsensusParams};
 use malachitebft_engine::host::HostMsg;
 use malachitebft_engine::network::NetworkMsg;
 use malachitebft_engine::node::NodeMsg;
-use malachitebft_engine::sync::Msg as SyncMsg;
+use malachitebft_engine::sync::SyncRef;
 use malachitebft_engine::util::events::{Event, TxEvent};
-use malachitebft_engine::util::output_port::OutputPort;
+use malachitebft_engine::util::value_admission::ValueAdmissionPublisher;
 use malachitebft_engine::wal::Msg as WalMsg;
 use malachitebft_metrics::{Metrics, SharedRegistry};
 
-struct IgnoreActor<Msg> {
+pub(crate) struct IgnoreActor<Msg> {
     _marker: PhantomData<fn(Msg)>,
 }
 
@@ -50,10 +51,10 @@ where
     }
 }
 
-/// WAL stub that answers the RPC-style WAL commands RestartHeight issues.
+/// WAL stub that answers the RPC-style WAL commands a height start issues.
 ///
 /// `IgnoreActor` would leave `ractor::call!(WalMsg::Reset)` hanging forever.
-struct WalStub;
+pub(crate) struct WalStub;
 
 #[async_trait]
 impl Actor for WalStub {
@@ -96,7 +97,7 @@ impl Actor for WalStub {
 }
 
 /// Host stub that answers the blocking `StartedRound` call during height start.
-struct HostStub;
+pub(crate) struct HostStub;
 
 #[async_trait]
 impl Actor for HostStub {
@@ -126,7 +127,7 @@ impl Actor for HostStub {
     }
 }
 
-async fn spawn_ignore_actor<Msg>() -> ActorRef<Msg>
+pub(crate) async fn spawn_ignore_actor<Msg>() -> ActorRef<Msg>
 where
     Msg: ractor::Message,
 {
@@ -143,7 +144,7 @@ where
     actor
 }
 
-fn metrics_in_isolated_registry() -> Metrics {
+pub(crate) fn metrics_in_isolated_registry() -> Metrics {
     let registry = SharedRegistry::new(Default::default(), None);
     Metrics::register(&registry)
 }
@@ -170,9 +171,10 @@ async fn consensus_actor_terminates_on_start_height_error() {
         network.clone(),
         host.clone(),
         wal.clone(),
-        Arc::new(OutputPort::<SyncMsg<TestContext>>::new()),
+        Arc::new(OnceLock::<SyncRef<TestContext>>::new()),
         metrics_in_isolated_registry(),
         TxEvent::new(),
+        ValueAdmissionPublisher::new(),
         node.clone(),
         tracing::Span::current(),
     )
@@ -200,11 +202,12 @@ async fn consensus_actor_terminates_on_start_height_error() {
     node.stop(None);
 }
 
-/// `RestartHeight` must not be buffered while the consensus actor is outside
-/// `Phase::Running`. Otherwise the message sits in `msg_buffer` forever and the
-/// height never restarts.
+#[rstest]
+#[case::same_height(Height::new(2))]
+#[case::lower_height(Height::new(1))]
+#[case::skipped_height(Height::new(4))]
 #[tokio::test]
-async fn restart_height_is_processed_while_not_running() {
+async fn consensus_actor_terminates_on_start_height_other_than_next(#[case] next_height: Height) {
     let ctx = TestContext::default();
     let network = spawn_ignore_actor::<NetworkMsg<TestContext>>().await;
     let (host, _) = Actor::spawn(None, HostStub, ()).await.expect("spawn host");
@@ -230,9 +233,10 @@ async fn restart_height_is_processed_while_not_running() {
         network.clone(),
         host.clone(),
         wal.clone(),
-        Arc::new(OutputPort::<SyncMsg<TestContext>>::new()),
+        Arc::new(OnceLock::<SyncRef<TestContext>>::new()),
         metrics_in_isolated_registry(),
         tx_event,
+        ValueAdmissionPublisher::new(),
         node.clone(),
         tracing::Span::current(),
     )
@@ -245,27 +249,31 @@ async fn restart_height_is_processed_while_not_running() {
         LinearTimeouts::default(),
         None,
     );
-    let height = Height::new(1);
+    let current_height = Height::new(2);
 
     consensus
-        .cast(ConsensusMsg::RestartHeight(height, params))
-        .expect("cast RestartHeight");
+        .cast(ConsensusMsg::StartHeight(current_height, params.clone()))
+        .expect("cast StartHeight");
 
-    let started = timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(2), async {
         loop {
             match events.recv().await.expect("event channel open") {
-                Event::StartedHeight(h, is_restart) if h == height && is_restart => break,
+                Event::StartedHeight(h) if h == current_height => break,
                 _ => continue,
             }
         }
     })
-    .await;
+    .await
+    .expect("consensus should start the first height");
 
-    assert!(
-        started.is_ok(),
-        "RestartHeight must be processed while phase != Running; \
-         without the should_buffer exemption this times out"
-    );
+    consensus
+        .cast(ConsensusMsg::StartHeight(next_height, params))
+        .expect("cast StartHeight");
+
+    consensus
+        .wait(Some(Duration::from_secs(2)))
+        .await
+        .expect("consensus actor should terminate on a height other than the next one");
 
     network.stop(None);
     host.stop(None);

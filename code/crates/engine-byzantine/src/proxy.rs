@@ -440,7 +440,8 @@ impl<Ctx: Context> ByzantineNetworkProxy<Ctx> {
             .signer
             .sign_proposal(conflicting_proposal)
             .await
-            .map_err(|e| eyre!("Failed to sign conflicting proposal: {e}"))?;
+            .map_err(|e| eyre!("Failed to sign conflicting proposal: {e}"))?
+            .expect("this proxy is driven by a local signer, which cannot refuse");
 
         self.real_network
             .cast(NetworkMsg::PublishConsensusMsg(
@@ -512,7 +513,8 @@ impl<Ctx: Context> ByzantineNetworkProxy<Ctx> {
             .signer
             .sign_vote(conflicting_vote)
             .await
-            .map_err(|e| eyre!("Failed to sign conflicting vote: {e}"))?;
+            .map_err(|e| eyre!("Failed to sign conflicting vote: {e}"))?
+            .expect("this proxy is driven by a local signer, which cannot refuse");
 
         self.real_network
             .cast(wrap(signed))

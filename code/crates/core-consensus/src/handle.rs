@@ -47,20 +47,13 @@ where
     Ctx: Context,
 {
     match input {
-        Input::StartHeight(
-            height,
-            validator_set,
-            is_restart,
-            target_time,
-            vote_extension_policy,
-        ) => {
+        Input::StartHeight(height, validator_set, target_time, vote_extension_policy) => {
             reset_and_start_height(
                 co,
                 state,
                 metrics,
                 height,
                 validator_set,
-                is_restart,
                 target_time,
                 vote_extension_policy,
             )
@@ -80,5 +73,6 @@ where
         Input::RoundCertificate(certificate) => {
             on_round_certificate(co, state, metrics, certificate).await
         }
+        Input::Abstained(..) => Ok(()), // Noop
     }
 }

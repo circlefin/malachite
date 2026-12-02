@@ -5,6 +5,7 @@
 //! - the tag-byte + u64-length-prefix framing applied to every persistable [`Input`] variant
 //!   that delegates to the codec layer (`Vote`, `Proposal`, `ProposedValue`, `PolkaCertificate`);
 //! - the compact custom format used for `TimeoutElapsed` (tag + step byte + i64 BE round);
+//! - the compact custom format used for `Abstained` (tag + kind byte + i64 BE round);
 //! - the stable tag values that determine on-disk backward compatibility;
 //! - the rejection of [`Input`] variants that must not be persisted.
 
@@ -15,7 +16,7 @@ use arc_malachitebft_test::{
     Address, Height, Proposal, Signature, TestContext, Value, ValueId, Vote,
 };
 
-use malachitebft_core_consensus::{Input, LocallyProposedValue, ProposedValue};
+use malachitebft_core_consensus::{Input, LocallyProposedValue, ProposedValue, RecordKind};
 use malachitebft_core_types::{
     NilOrVal, PolkaCertificate, PolkaSignature, Round, SignedProposal, SignedVote, Timeout,
     Validity, ValueOrigin,
@@ -28,6 +29,7 @@ const TAG_CONSENSUS: u8 = 0x01;
 const TAG_TIMEOUT: u8 = 0x02;
 const TAG_PROPOSED_VALUE: u8 = 0x04;
 const TAG_POLKA_CERTIFICATE: u8 = 0x08;
+const TAG_ABSTENTION: u8 = 0x10;
 
 fn encode_to_bytes(entry: &Input<TestContext>) -> Vec<u8> {
     let codec = ProtobufCodec;
@@ -256,6 +258,88 @@ fn timeout_decodes_fixed_byte_fixture() {
     };
     assert_eq!(got.round, Round::new(5));
     assert_eq!(got.kind, malachitebft_core_types::TimeoutKind::Prevote);
+}
+
+#[test]
+fn abstention_round_trip() {
+    for kind in [
+        RecordKind::Prevote,
+        RecordKind::Precommit,
+        RecordKind::Proposal,
+    ] {
+        for round in [Round::new(0), Round::new(7), Round::new(u32::MAX)] {
+            let entry = Input::Abstained(kind, round);
+            let bytes = encode_to_bytes(&entry);
+            assert_eq!(
+                bytes[0], TAG_ABSTENTION,
+                "Abstained must encode under TAG_ABSTENTION"
+            );
+            assert_eq!(
+                bytes.len(),
+                1 /* tag */ + 1 /* kind */ + 8, /* round */
+                "Abstained uses a fixed 10-byte custom format"
+            );
+
+            let decoded = round_trip(&entry);
+            let Input::Abstained(got_kind, got_round) = decoded else {
+                panic!("expected Abstained variant, got {decoded:?}");
+            };
+            assert_eq!(got_kind, kind);
+            assert_eq!(got_round, round);
+        }
+    }
+}
+
+/// Hand-rolled byte sequences for an abstention at round 5 under each record kind
+/// (`[tag][kind][round: i64 BE]`). As for timeouts, this pins the on-disk format down
+/// independently of the round-trip test: a regression that renumbers the kinds, re-orders
+/// fields, or alters the round encoding fails here even if encode/decode stay self-consistent.
+#[test]
+fn abstention_decodes_fixed_byte_fixture() {
+    let codec = ProtobufCodec;
+
+    for (kind_byte, kind) in [
+        (0x01, RecordKind::Prevote),
+        (0x02, RecordKind::Precommit),
+        (0x03, RecordKind::Proposal),
+    ] {
+        #[rustfmt::skip]
+        let bytes: &[u8] = &[
+            0x10,                                              // tag = TAG_ABSTENTION
+            kind_byte,                                         // record kind
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,    // round = 5 (i64 BE)
+        ];
+        let decoded = decode_entry::<TestContext, _, _>(&codec, Cursor::new(bytes.to_vec()))
+            .expect("decode_entry on hand-rolled abstention bytes");
+        let Input::Abstained(got_kind, got_round) = decoded else {
+            panic!("expected Abstained variant, got {decoded:?}");
+        };
+        assert_eq!(got_kind, kind);
+        assert_eq!(got_round, Round::new(5));
+    }
+}
+
+/// An abstention whose kind byte is not assigned to any [`RecordKind`] must surface as an
+/// `InvalidData` decode error rather than panicking or decoding as some other kind.
+#[test]
+fn abstention_with_unknown_kind_is_rejected() {
+    let codec = ProtobufCodec;
+
+    for kind_byte in [0x00, 0x04, 0xFF] {
+        #[rustfmt::skip]
+        let bytes: &[u8] = &[
+            0x10,                                              // tag = TAG_ABSTENTION
+            kind_byte,                                         // unassigned record kind
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,    // round = 5 (i64 BE)
+        ];
+        let err = decode_entry::<TestContext, _, _>(&codec, Cursor::new(bytes.to_vec()))
+            .expect_err("decode_entry must reject an unknown abstention kind");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "kind byte {kind_byte:#04x}"
+        );
+    }
 }
 
 /// The WAL codec must refuse [`Input`] variants that should not be persisted, so a stray

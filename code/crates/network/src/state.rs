@@ -7,11 +7,11 @@ use libp2p::identify;
 use libp2p::request_response::InboundRequestId;
 use libp2p::Multiaddr;
 use malachitebft_discovery as discovery;
-use malachitebft_discovery::util::strip_peer_id_from_multiaddr;
 use malachitebft_sync as sync;
 
 use crate::behaviour::Behaviour;
 use crate::metrics::Metrics as NetworkMetrics;
+use crate::persistent_peers::PersistentPeers;
 use crate::{Channel, ChannelNames, PeerType, PersistentPeerError};
 use malachitebft_discovery::ConnectionDirection;
 
@@ -152,8 +152,7 @@ impl PeerInfo {
 pub struct State {
     pub sync_channels: HashMap<InboundRequestId, sync::ResponseChannel>,
     pub discovery: discovery::Discovery<Behaviour>,
-    pub persistent_peer_ids: HashSet<libp2p::PeerId>,
-    pub persistent_peer_addrs: Vec<Multiaddr>,
+    pub(crate) persistent_peers: PersistentPeers,
     /// Latest validator set from consensus
     pub validator_set: HashSet<ValidatorInfo>,
     pub(crate) metrics: NetworkMetrics,
@@ -192,6 +191,13 @@ impl State {
         &mut self,
         new_validators: HashSet<ValidatorInfo>,
     ) -> Vec<(libp2p::PeerId, f64)> {
+        // Classification only depends on the validator set: peers are classified against it
+        // the moment their proof is verified, and the local node whenever the set changes.
+        // An identical set therefore cannot reclassify anything, so skip the walk over peers.
+        if new_validators == self.validator_set {
+            return Vec::new();
+        }
+
         // Store the new validator set
         self.validator_set = new_validators;
 
@@ -234,6 +240,7 @@ impl State {
     /// Returns a list of (peer_id, new_score) for peers whose type changed.
     fn reclassify_peers(&mut self) -> Vec<(libp2p::PeerId, f64)> {
         let mut changed_peers = Vec::new();
+        let mut validator_updates = Vec::new();
 
         for (peer_id, peer_info) in self.peer_info.iter_mut() {
             // Only re-evaluate peers with verified proofs
@@ -248,6 +255,7 @@ impl State {
                 .find_map(|v| v.address_for_public_key(public_key));
 
             let is_in_validator_set = validator_address.is_some();
+            validator_updates.push((*peer_id, is_in_validator_set));
 
             let new_type = peer_info
                 .peer_type
@@ -270,7 +278,22 @@ impl State {
             }
         }
 
+        // Applied outside the loop, which holds a mutable borrow of `peer_info`.
+        for (peer_id, is_in_validator_set) in validator_updates {
+            self.set_discovery_validator(&peer_id, is_in_validator_set);
+        }
+
         changed_peers
+    }
+
+    /// Mirror a peer's validator status into the discovery layer, which classifies
+    /// trust for outbound repair but cannot see [`PeerType`].
+    fn set_discovery_validator(&mut self, peer_id: &libp2p::PeerId, is_validator: bool) {
+        if is_validator {
+            self.discovery.mark_verified_validator(*peer_id);
+        } else {
+            self.discovery.clear_verified_validator(peer_id);
+        }
     }
 
     /// Record that a peer sent a valid proof with the given public key.
@@ -320,33 +343,30 @@ impl State {
         // Set consensus_address only if in validator set (for display/metrics)
         peer_info.consensus_address = validator_address.map(|s| s.to_string());
 
-        apply_peer_type_change(
+        let result = apply_peer_type_change(
             peer_id,
             peer_info,
             &old_peer_info,
             new_type,
             &mut self.metrics,
-        )
+        );
+
+        self.set_discovery_validator(peer_id, is_in_validator_set);
+
+        result
     }
 
     pub(crate) fn new(
         discovery: discovery::Discovery<Behaviour>,
-        persistent_peer_addrs: Vec<Multiaddr>,
+        persistent_peers: PersistentPeers,
         local_node: LocalNodeInfo,
         metrics: NetworkMetrics,
         enable_explicit_peering: bool,
     ) -> Self {
-        // Extract PeerIds from persistent peer Multiaddrs if they contain /p2p/<peer_id>
-        let persistent_peer_ids = persistent_peer_addrs
-            .iter()
-            .filter_map(extract_peer_id_from_multiaddr)
-            .collect();
-
         Self {
             sync_channels: Default::default(),
             discovery,
-            persistent_peer_ids,
-            persistent_peer_addrs,
+            persistent_peers,
             validator_set: HashSet::new(),
             metrics,
             local_node,
@@ -356,53 +376,27 @@ impl State {
         }
     }
 
-    /// Check if a peer is persistent, by PeerId or by connection address.
-    fn is_persistent_peer(
-        &self,
-        peer_id: &libp2p::PeerId,
-        connection_id: libp2p::swarm::ConnectionId,
-    ) -> bool {
-        self.persistent_peer_ids.contains(peer_id)
-            || self.is_persistent_peer_by_address(connection_id)
-    }
-
-    /// Remove a peer identity learned from a transport-only persistent address.
-    /// Identities embedded in configured addresses remain valid while disconnected.
-    pub(crate) fn remove_learned_persistent_peer_id(&mut self, peer_id: &libp2p::PeerId) {
-        let is_configured_by_id = self
-            .persistent_peer_addrs
-            .iter()
-            .filter_map(extract_peer_id_from_multiaddr)
-            .any(|configured_peer_id| configured_peer_id == *peer_id);
-
-        if !is_configured_by_id {
-            self.persistent_peer_ids.remove(peer_id);
-        }
-    }
-
-    /// Check if a peer is a persistent peer by matching its addresses against persistent peer addresses
+    /// Expected PeerId when the connection remote address matches a configured
+    /// persistent peer transport address.
     ///
-    /// For inbound connections, we use the actual remote address from the connection endpoint
-    /// to prevent address spoofing attacks where a malicious peer could claim to be a
-    /// persistent peer by faking its `listen_addrs` in the Identify message.
-    fn is_persistent_peer_by_address(&self, connection_id: libp2p::swarm::ConnectionId) -> bool {
-        // Use actual remote address for both inbound and outbound connections
-        // This prevents address spoofing for inbound, and for outbound it's the address we dialed
-        let Some(conn_info) = self.discovery.connections.get(&connection_id) else {
-            return false;
-        };
+    /// Identify listen addresses are not compared. A node that listens on
+    /// `0.0.0.0` reports every interface address, and a private address is not
+    /// unique across networks.
+    pub(crate) fn expected_persistent_peer_id(
+        &self,
+        connection_id: libp2p::swarm::ConnectionId,
+    ) -> Option<libp2p::PeerId> {
+        let remote = self
+            .discovery
+            .connections
+            .get(&connection_id)
+            .map(|c| &c.remote_addr)?;
+        self.persistent_peers.expected_id_for(remote)
+    }
 
-        let remote_addr_without_p2p = strip_peer_id_from_multiaddr(&conn_info.remote_addr);
-
-        for persistent_addr in &self.persistent_peer_addrs {
-            let persistent_addr_without_p2p = strip_peer_id_from_multiaddr(persistent_addr);
-
-            if remote_addr_without_p2p == persistent_addr_without_p2p {
-                return true;
-            }
-        }
-
-        false
+    /// Check if a peer id is present on a configured persistent peer address.
+    fn is_persistent_peer(&self, peer_id: &libp2p::PeerId) -> bool {
+        self.persistent_peers.contains_id(peer_id)
     }
 
     /// Update peer information from gossipsub (scores and mesh membership)
@@ -450,6 +444,28 @@ impl State {
         }
     }
 
+    /// Compute the peer's score from its type, before discovery classifies the connection.
+    ///
+    /// Discovery ranks candidates by their GossipSub score, so the score of an arriving
+    /// peer has to be published before discovery runs any selection on it. Otherwise a
+    /// validator or persistent peer completing Identify is still scored as unknown and can
+    /// lose its outbound slot to a full node that arrived earlier.
+    ///
+    /// [`Self::update_peer`] recomputes the same score once the peer record is written.
+    pub(crate) fn classify_peer_score(&self, peer_id: libp2p::PeerId) -> f64 {
+        let is_persistent = self.is_persistent_peer(&peer_id);
+
+        // A proof may have been verified before Identify completed, in which case the
+        // peer is a known validator even though no peer record exists yet.
+        let is_validator = self
+            .peer_info
+            .get(&peer_id)
+            .is_some_and(|info| info.peer_type.is_validator())
+            || self.pending_verified_proofs.contains_key(&peer_id);
+
+        crate::peer_scoring::get_peer_score(PeerType::new(is_persistent, is_validator))
+    }
+
     /// Update the peer information after Identify completes and compute peer score.
     ///
     /// This method:
@@ -464,11 +480,7 @@ impl State {
         connection_id: libp2p::swarm::ConnectionId,
         info: &identify::Info,
     ) -> f64 {
-        // Determine peer type using actual remote address for inbound connections
-        let is_persistent = self.is_persistent_peer(&peer_id, connection_id);
-        if is_persistent {
-            self.persistent_peer_ids.insert(peer_id);
-        }
+        let is_persistent = self.is_persistent_peer(&peer_id);
 
         // Use actual connection address (dialed for outbound, source for inbound)
         // This is more reliable than self-reported listen_addrs from identify
@@ -671,35 +683,19 @@ impl State {
         addr: Multiaddr,
         swarm: &mut libp2p::Swarm<Behaviour>,
     ) -> Result<(), PersistentPeerError> {
-        // Check if already exists
-        if self.persistent_peer_addrs.contains(&addr) {
-            return Err(PersistentPeerError::AlreadyExists);
-        }
+        let peer_id = self.persistent_peers.add(addr.clone())?;
 
-        // Extract PeerId from multiaddr if present
-        if let Some(peer_id) = extract_peer_id_from_multiaddr(&addr) {
-            self.persistent_peer_ids.insert(peer_id);
+        // Update peer type and score if already connected
+        Self::update_peer_persistent_status(peer_id, self.peer_info.get_mut(&peer_id), true, swarm);
 
-            // Update peer type and score if already connected
-            Self::update_peer_persistent_status(
-                peer_id,
-                self.peer_info.get_mut(&peer_id),
-                true,
-                swarm,
-            );
+        // Promote from ephemeral if already connected
+        self.try_prioritize_peer(peer_id);
 
-            // Promote from ephemeral if already connected
-            self.try_prioritize_peer(peer_id);
-
-            // For a peer that is already connected, add it to the gossipsub
-            // explicit-peer set now. For one not yet connected, this is a
-            // no-op; the Identify handler picks it up when the connection
-            // completes.
-            self.add_explicit_peer_to_gossipsub(swarm, peer_id);
-        }
-
-        // Add to persistent peer list
-        self.persistent_peer_addrs.push(addr.clone());
+        // For a peer that is already connected, add it to the gossipsub
+        // explicit-peer set now. For one not yet connected, this is a
+        // no-op; the Identify handler picks it up when the connection
+        // completes.
+        self.add_explicit_peer_to_gossipsub(swarm, peer_id);
 
         // Update discovery layer to add this as a bootstrap node
         self.discovery.add_bootstrap_node(addr.clone());
@@ -719,57 +715,47 @@ impl State {
         Ok(())
     }
 
-    /// Remove a persistent peer at runtime
+    /// Remove a persistent peer address at runtime.
+    ///
+    /// Peer-level cleanup runs only when this was the last address for that PeerId.
     pub(crate) fn remove_persistent_peer(
         &mut self,
         addr: Multiaddr,
         swarm: &mut libp2p::Swarm<Behaviour>,
     ) -> Result<(), PersistentPeerError> {
-        // Check if exists and remove from persistent peer list
-        let Some(pos) = self.persistent_peer_addrs.iter().position(|a| a == &addr) else {
-            return Err(PersistentPeerError::NotFound);
-        };
+        let (peer_id, last_address) = self.persistent_peers.remove(&addr)?;
 
-        self.persistent_peer_addrs.remove(pos);
+        self.discovery
+            .cancel_dial_attempts(&addr, last_address.then_some(peer_id));
+        self.discovery.remove_bootstrap_node(&addr);
 
-        // Prefer the stable identity in the configured address because discovery
-        // clears its learned association after the last connection closes.
-        let peer_id = extract_peer_id_from_multiaddr(&addr)
-            .or_else(|| self.discovery.get_peer_id_for_addr(&addr));
-
-        if let Some(peer_id) = peer_id {
-            self.persistent_peer_ids.remove(&peer_id);
-
-            // Remove from the gossipsub explicit-peer set before the peer
-            // stays connected as a non-persistent peer.
-            self.remove_explicit_peer_from_gossipsub(swarm, &peer_id);
-
-            // Update peer type and score if connected
-            Self::update_peer_persistent_status(
-                peer_id,
-                self.peer_info.get_mut(&peer_id),
-                false,
-                swarm,
-            );
-
-            // If peer is connected, disconnect it if
-            // - `persistent_peers_only` is configured,
-            // - or outbound connection exists
-            // Do not disconnect if there are inbound connections as the peer might have us as their persistent peer
-            let should_disconnect =
-                self.local_node.persistent_peers_only || !self.discovery.is_inbound_peer(&peer_id);
-
-            if swarm.is_connected(&peer_id) && should_disconnect {
-                let _ = swarm.disconnect_peer_id(peer_id);
-                tracing::info!(%peer_id, %addr, "Disconnecting from removed persistent peer");
-            }
+        if !last_address {
+            return Ok(());
         }
 
-        // Cancel any in-progress dial attempts for this address and peer
-        self.discovery.cancel_dial_attempts(&addr, peer_id);
+        // Remove from the gossipsub explicit-peer set before the peer
+        // stays connected as a non-persistent peer.
+        self.remove_explicit_peer_from_gossipsub(swarm, &peer_id);
 
-        // Update discovery layer
-        self.discovery.remove_bootstrap_node(&addr);
+        // Update peer type and score if connected
+        Self::update_peer_persistent_status(
+            peer_id,
+            self.peer_info.get_mut(&peer_id),
+            false,
+            swarm,
+        );
+
+        // If peer is connected, disconnect it if
+        // - `persistent_peers_only` is configured,
+        // - or outbound connection exists
+        // Do not disconnect if there are inbound connections as the peer might have us as their persistent peer
+        let should_disconnect =
+            self.local_node.persistent_peers_only || !self.discovery.is_inbound_peer(&peer_id);
+
+        if swarm.is_connected(&peer_id) && should_disconnect {
+            let _ = swarm.disconnect_peer_id(peer_id);
+            tracing::info!(%peer_id, %addr, "Disconnecting from removed persistent peer");
+        }
 
         Ok(())
     }
@@ -856,18 +842,6 @@ impl State {
     }
 }
 
-/// Extract PeerId from a Multiaddr if it contains a /p2p/<peer_id> component
-fn extract_peer_id_from_multiaddr(addr: &Multiaddr) -> Option<libp2p::PeerId> {
-    use libp2p::multiaddr::Protocol;
-
-    for protocol in addr.iter() {
-        if let Protocol::P2p(peer_id) = protocol {
-            return Some(peer_id);
-        }
-    }
-    None
-}
-
 /// Applies a peer type change, refreshes the stored metric labels, and reports
 /// whether the gossipsub application-specific score must be pushed to the swarm.
 ///
@@ -907,9 +881,26 @@ pub(crate) mod tests {
 
     /// Create a minimal `State` with disabled discovery and an optional local consensus address.
     fn test_state_with_local_addr(consensus_address: Option<&str>) -> State {
+        test_state_with(Config::new(false), vec![], consensus_address)
+    }
+
+    /// Create a minimal `State` with disabled discovery enforcing `persistent_peers_only`
+    /// over `persistent_peers`.
+    pub(crate) fn test_state_persistent_peers_only(persistent_peers: Vec<Multiaddr>) -> State {
+        let mut config = Config::new(false);
+        config.set_persistent_peers_only(true);
+        test_state_with(config, persistent_peers, None)
+    }
+
+    fn test_state_with(
+        config: Config,
+        persistent_peers: Vec<Multiaddr>,
+        consensus_address: Option<&str>,
+    ) -> State {
+        let persistent_peers_only = config.persistent_peers_only;
         let mut registry = malachitebft_metrics::Registry::default();
         let discovery =
-            discovery::Discovery::<Behaviour>::new(Config::new(false), vec![], &mut registry);
+            discovery::Discovery::<Behaviour>::new(config, persistent_peers.clone(), &mut registry);
         let metrics = NetworkMetrics::new(&mut registry);
 
         let local_node = LocalNodeInfo {
@@ -919,39 +910,49 @@ pub(crate) mod tests {
             consensus_address: consensus_address.map(|s| s.to_string()),
             proof_bytes: None,
             is_validator: false,
-            persistent_peers_only: false,
+            persistent_peers_only,
             subscribed_topics: HashSet::new(),
         };
 
-        State::new(discovery, vec![], local_node, metrics, false)
+        let persistent_peers =
+            PersistentPeers::try_from_addrs(persistent_peers).expect("valid persistent peers");
+
+        State::new(discovery, persistent_peers, local_node, metrics, false)
     }
 
     #[test]
-    fn remove_learned_persistent_peer_id_drops_address_learned_identity() {
+    fn expected_persistent_peer_id_matches_the_remote_address_only() {
         let mut state = test_state();
-        let peer_id = libp2p::PeerId::random();
-        state
-            .persistent_peer_addrs
-            .push("/ip4/127.0.0.1/tcp/26656".parse().unwrap());
-        state.persistent_peer_ids.insert(peer_id);
+        let configured = libp2p::PeerId::random();
+        let listen: Multiaddr = "/ip4/127.0.0.1/tcp/27000".parse().unwrap();
+        let configured_addr = listen
+            .clone()
+            .with(libp2p::multiaddr::Protocol::P2p(configured));
+        state.persistent_peers.add(configured_addr).unwrap();
 
-        state.remove_learned_persistent_peer_id(&peer_id);
+        let connection_id = libp2p::swarm::ConnectionId::new_unchecked(1);
+        state.discovery.connections.insert(
+            connection_id,
+            discovery::ConnectionInfo {
+                direction: ConnectionDirection::Inbound,
+                remote_addr: "/ip4/10.1.2.3/tcp/40000".parse().unwrap(),
+            },
+        );
+        assert_eq!(state.expected_persistent_peer_id(connection_id), None);
 
-        assert!(!state.persistent_peer_ids.contains(&peer_id));
-    }
-
-    #[test]
-    fn remove_learned_persistent_peer_id_keeps_configured_identity() {
-        let mut state = test_state();
-        let peer_id = libp2p::PeerId::random();
-        state
-            .persistent_peer_addrs
-            .push(format!("/p2p/{peer_id}").parse().unwrap());
-        state.persistent_peer_ids.insert(peer_id);
-
-        state.remove_learned_persistent_peer_id(&peer_id);
-
-        assert!(state.persistent_peer_ids.contains(&peer_id));
+        let matching_id = libp2p::swarm::ConnectionId::new_unchecked(2);
+        state.discovery.connections.insert(
+            matching_id,
+            discovery::ConnectionInfo {
+                direction: ConnectionDirection::Outbound,
+                remote_addr: listen
+                    .with(libp2p::multiaddr::Protocol::P2p(libp2p::PeerId::random())),
+            },
+        );
+        assert_eq!(
+            state.expected_persistent_peer_id(matching_id),
+            Some(configured)
+        );
     }
 
     /// Create default full-node peer info.
@@ -973,6 +974,57 @@ pub(crate) mod tests {
     fn insert_peer(state: &mut State, peer_id: libp2p::PeerId, info: PeerInfo) {
         state.metrics.record_new_peer(&peer_id, &info);
         state.peer_info.insert(peer_id, info);
+    }
+
+    // ── validator status mirrored into the discovery layer ───────────
+
+    #[test]
+    fn verified_validator_is_trusted() {
+        let mut state = test_state();
+        let peer_id = libp2p::PeerId::random();
+        let public_key = vec![1, 2, 3];
+
+        insert_peer(&mut state, peer_id, test_peer_info());
+        state.validator_set.insert(ValidatorInfo {
+            address: "val_addr_1".to_string(),
+            public_key: public_key.clone(),
+            voting_power: 100,
+        });
+
+        state.record_verified_proof(&peer_id, public_key);
+
+        assert!(state.discovery.is_trusted_peer(&peer_id));
+    }
+
+    #[test]
+    fn peer_with_proof_outside_validator_set_is_not_trusted() {
+        let mut state = test_state();
+        let peer_id = libp2p::PeerId::random();
+
+        insert_peer(&mut state, peer_id, test_peer_info());
+        state.record_verified_proof(&peer_id, vec![4, 5, 6]);
+
+        assert!(!state.discovery.is_trusted_peer(&peer_id));
+    }
+
+    #[test]
+    fn validator_leaving_the_set_is_no_longer_trusted() {
+        let mut state = test_state();
+        let peer_id = libp2p::PeerId::random();
+        let public_key = vec![1, 2, 3];
+
+        insert_peer(&mut state, peer_id, test_peer_info());
+        state.validator_set.insert(ValidatorInfo {
+            address: "val_addr_1".to_string(),
+            public_key: public_key.clone(),
+            voting_power: 100,
+        });
+        state.record_verified_proof(&peer_id, public_key);
+        assert!(state.discovery.is_trusted_peer(&peer_id));
+
+        let _ = state.process_validator_set_update(HashSet::new());
+
+        assert!(!state.discovery.is_trusted_peer(&peer_id));
     }
 
     // ── record_verified_proof tests ──────────────────────────────────
@@ -1085,6 +1137,11 @@ pub(crate) mod tests {
         info.consensus_address = Some("old_addr".to_string());
         info.score = VALIDATOR_SCORE;
         insert_peer(&mut state, peer_id, info);
+        state.validator_set.insert(ValidatorInfo {
+            address: "old_addr".to_string(),
+            public_key: public_key.clone(),
+            voting_power: 50,
+        });
 
         // Empty validator set → peer should be demoted
         let changed = state.process_validator_set_update(HashSet::new());
@@ -1107,12 +1164,47 @@ pub(crate) mod tests {
 
         // Peer without consensus_public_key
         insert_peer(&mut state, peer_id, test_peer_info());
+        state.validator_set.insert(ValidatorInfo {
+            address: "some_addr".to_string(),
+            public_key: vec![1, 2, 3],
+            voting_power: 10,
+        });
 
         let changed = state.process_validator_set_update(HashSet::new());
 
         // No changes since peer has no proof to match
         assert!(changed.is_empty());
         assert!(!state.peer_info[&peer_id].peer_type.is_validator());
+    }
+
+    #[test]
+    fn reclassify_skipped_when_validator_set_is_unchanged() {
+        let mut state = test_state();
+        let peer_id = libp2p::PeerId::random();
+        let public_key = vec![16, 17, 18];
+
+        let mut info = test_peer_info();
+        info.consensus_public_key = Some(public_key.clone());
+        insert_peer(&mut state, peer_id, info);
+
+        let mut validators = HashSet::new();
+        validators.insert(ValidatorInfo {
+            address: "val_addr".to_string(),
+            public_key: public_key.clone(),
+            voting_power: 50,
+        });
+
+        // First update promotes the peer
+        let changed = state.process_validator_set_update(validators.clone());
+        assert_eq!(changed.len(), 1);
+
+        // Re-sending the same set reports nothing and leaves the classification intact
+        let changed = state.process_validator_set_update(validators);
+        assert!(changed.is_empty());
+
+        let info = &state.peer_info[&peer_id];
+        assert!(info.peer_type.is_validator());
+        assert_eq!(info.consensus_address.as_deref(), Some("val_addr"));
     }
 
     #[test]
@@ -1176,6 +1268,11 @@ pub(crate) mod tests {
     fn reclassify_local_node_loses_validator() {
         let mut state = test_state_with_local_addr(Some("my_consensus_addr"));
         state.local_node.is_validator = true;
+        state.validator_set.insert(ValidatorInfo {
+            address: "my_consensus_addr".to_string(),
+            public_key: vec![99],
+            voting_power: 100,
+        });
 
         // Empty validator set
         let _ = state.process_validator_set_update(HashSet::new());
@@ -1266,7 +1363,7 @@ pub(crate) mod tests {
     ///
     /// `ResponseChannel<T>` has no public constructor; we transmute from its inner
     /// `futures::channel::oneshot::Sender<T>`.
-    fn test_response_channel() -> sync::ResponseChannel {
+    pub(crate) fn test_response_channel() -> sync::ResponseChannel {
         let (sender, _receiver) = futures::channel::oneshot::channel::<sync::RawResponse>();
         // SAFETY: ResponseChannel<T> is a newtype over oneshot::Sender<T>.
         unsafe { std::mem::transmute(sender) }
@@ -1342,7 +1439,13 @@ pub(crate) mod tests {
             subscribed_topics: HashSet::new(),
         };
 
-        State::new(discovery, vec![], local_node, metrics, false)
+        State::new(
+            discovery,
+            PersistentPeers::default(),
+            local_node,
+            metrics,
+            false,
+        )
     }
 
     /// Simulate a peer with an active connection (ephemeral by default).

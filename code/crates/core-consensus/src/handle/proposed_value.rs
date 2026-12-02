@@ -1,7 +1,7 @@
 use crate::prelude::*;
 
+use crate::admission::ProposedValueStorage;
 use crate::handle::driver::apply_driver_input;
-use crate::state::ProposedValueStorage;
 use crate::types::ProposedValue;
 
 use super::sync::maybe_sync_decision;

@@ -3,7 +3,7 @@ use derive_where::derive_where;
 
 use crate::{Context, VoteExtensionPolicy};
 
-/// Consensus parameters to use when starting or restarting a height.
+/// Consensus parameters to use when starting a height.
 #[derive_where(Debug, Clone, PartialEq, Eq)]
 pub struct HeightParams<Ctx: Context> {
     /// Validator set for the height

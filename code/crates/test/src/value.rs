@@ -99,19 +99,16 @@ impl Protobuf for Value {
             .value
             .ok_or_else(|| ProtoError::missing_field::<Self::Proto>("value"))?;
 
-        let value = bytes[0..8].try_into().map_err(|_| {
-            ProtoError::Other(format!(
+        let Some((prefix, _)) = bytes.split_first_chunk::<8>() else {
+            return Err(ProtoError::Other(format!(
                 "Too few bytes, expected at least {}",
                 u64::BITS / 8
-            ))
-        })?;
-
+            )));
+        };
+        let value = u64::from_be_bytes(*prefix);
         let extensions = bytes.slice(8..);
 
-        Ok(Value {
-            value: u64::from_be_bytes(value),
-            extensions,
-        })
+        Ok(Value { value, extensions })
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
@@ -123,5 +120,42 @@ impl Protobuf for Value {
         Ok(proto::Value {
             value: Some(bytes.freeze()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(payload: &[u8]) -> Result<Value, ProtoError> {
+        Value::from_proto(proto::Value {
+            value: Some(Bytes::copy_from_slice(payload)),
+        })
+    }
+
+    #[test]
+    fn from_proto_decodes_id_and_extension_tail() {
+        let value = decode(&42u64.to_be_bytes()).expect("8-byte payload decodes");
+        assert_eq!(value.value, 42);
+        assert!(value.extensions.is_empty());
+
+        let mut payload = 0x0102_0304_0506_0708u64.to_be_bytes().to_vec();
+        payload.extend_from_slice(b"tail");
+        let value = decode(&payload).expect("payload with a tail decodes");
+        assert_eq!(value.value, 0x0102_0304_0506_0708);
+        assert_eq!(&value.extensions[..], b"tail");
+
+        for len in [0, 1, 7] {
+            let err = decode(&vec![0; len]).expect_err("short payload is rejected");
+            match err {
+                ProtoError::Other(message) => {
+                    assert!(
+                        message.contains("Too few bytes"),
+                        "unexpected error: {message}"
+                    );
+                }
+                other => panic!("expected ProtoError::Other, got {other:?}"),
+            }
+        }
     }
 }

@@ -21,7 +21,6 @@
 use std::io;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use asynchronous_codec::{FramedRead, FramedWrite};
 use bytes::Bytes;
 use libp2p::futures::io::{AsyncRead, AsyncWrite};
@@ -60,7 +59,6 @@ fn framing() -> UviBytes {
 #[derive(Clone, Default)]
 pub struct Codec;
 
-#[async_trait]
 impl request_response::Codec for Codec {
     type Protocol = StreamProtocol;
     type Request = ProofRequest;

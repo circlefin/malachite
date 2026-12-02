@@ -136,13 +136,29 @@ where
     Self: Send + Sync,
 {
     /// Sign the given vote with our private key.
-    async fn sign_vote(&self, vote: Ctx::Vote) -> Result<SignedMessage<Ctx, Ctx::Vote>, Error>;
+    ///
+    /// Returns `Ok(None)` when the signer is reachable and healthy but *declines* to sign this
+    /// particular vote — a signing refusal. A refusal is not an error: the caller must
+    /// proceed without this signature rather than treat the node as broken.
+    ///
+    /// `Err` instead means the signer could not be consulted or could not answer. Unlike `Err`,
+    /// `Ok(None)` will not change on retry.
+    ///
+    /// Example: a remote signer that enforces a monotonic watermark.
+    async fn sign_vote(
+        &self,
+        vote: Ctx::Vote,
+    ) -> Result<Option<SignedMessage<Ctx, Ctx::Vote>>, Error>;
 
     /// Sign the given proposal with our private key.
+    ///
+    /// `Ok(None)` is a signing refusal, with the same meaning as on [`Self::sign_vote`]: the
+    /// signer is healthy and declines this particular proposal. A watermarked remote signer
+    /// answers this way for a height and round it has already passed.
     async fn sign_proposal(
         &self,
         proposal: Ctx::Proposal,
-    ) -> Result<SignedMessage<Ctx, Ctx::Proposal>, Error>;
+    ) -> Result<Option<SignedMessage<Ctx, Ctx::Proposal>>, Error>;
 
     /// Sign the given vote extension with our private key.
     ///
@@ -230,14 +246,17 @@ where
     T: Signer<Ctx>,
     Ctx: Context,
 {
-    async fn sign_vote(&self, vote: Ctx::Vote) -> Result<SignedMessage<Ctx, Ctx::Vote>, Error> {
+    async fn sign_vote(
+        &self,
+        vote: Ctx::Vote,
+    ) -> Result<Option<SignedMessage<Ctx, Ctx::Vote>>, Error> {
         (*self).sign_vote(vote).await
     }
 
     async fn sign_proposal(
         &self,
         proposal: Ctx::Proposal,
-    ) -> Result<SignedMessage<Ctx, Ctx::Proposal>, Error> {
+    ) -> Result<Option<SignedMessage<Ctx, Ctx::Proposal>>, Error> {
         (*self).sign_proposal(proposal).await
     }
 
@@ -312,14 +331,17 @@ impl<Ctx> Signer<Ctx> for Box<dyn Signer<Ctx> + '_>
 where
     Ctx: Context,
 {
-    async fn sign_vote(&self, vote: Ctx::Vote) -> Result<SignedMessage<Ctx, Ctx::Vote>, Error> {
+    async fn sign_vote(
+        &self,
+        vote: Ctx::Vote,
+    ) -> Result<Option<SignedMessage<Ctx, Ctx::Vote>>, Error> {
         self.as_ref().sign_vote(vote).await
     }
 
     async fn sign_proposal(
         &self,
         proposal: Ctx::Proposal,
-    ) -> Result<SignedMessage<Ctx, Ctx::Proposal>, Error> {
+    ) -> Result<Option<SignedMessage<Ctx, Ctx::Proposal>>, Error> {
         self.as_ref().sign_proposal(proposal).await
     }
 
@@ -396,14 +418,17 @@ impl<Ctx> Signer<Ctx> for Arc<dyn Signer<Ctx> + '_>
 where
     Ctx: Context,
 {
-    async fn sign_vote(&self, vote: Ctx::Vote) -> Result<SignedMessage<Ctx, Ctx::Vote>, Error> {
+    async fn sign_vote(
+        &self,
+        vote: Ctx::Vote,
+    ) -> Result<Option<SignedMessage<Ctx, Ctx::Vote>>, Error> {
         self.as_ref().sign_vote(vote).await
     }
 
     async fn sign_proposal(
         &self,
         proposal: Ctx::Proposal,
-    ) -> Result<SignedMessage<Ctx, Ctx::Proposal>, Error> {
+    ) -> Result<Option<SignedMessage<Ctx, Ctx::Proposal>>, Error> {
         self.as_ref().sign_proposal(proposal).await
     }
 

@@ -9,7 +9,8 @@ mod n3f0_consensus_mode;
 mod n3f0_pubsub_protocol;
 mod n3f1;
 mod persistent_peers_only;
-mod reset;
+mod safety_hang;
+mod signer_outage;
 mod timeout_updates;
 mod validator_set;
 mod validity_change_on_restart;
@@ -29,6 +30,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 use tempfile::TempDir;
 
+use malachitebft_app::types::Keypair as NetworkKeypair;
 use malachitebft_signing_ed25519::PrivateKey;
 use malachitebft_test_app::config::Config;
 use malachitebft_test_app::node::{App, Handle};
@@ -73,6 +75,8 @@ pub struct NodeInfo {
     middleware: Arc<dyn Middleware>,
     config_modifier: ConfigModifier<Config>,
     validator: bool,
+    /// Pre-generated network keypair for this node (used to build persistent_peers with /p2p/<peer_id>)
+    network_keypair: NetworkKeypair,
 }
 
 fn global_slot() -> Option<usize> {
@@ -127,6 +131,7 @@ impl NodeRunner<TestContext> for TestRunner {
                         middleware: Arc::clone(&node.middleware),
                         config_modifier: Arc::clone(&node.config_modifier),
                         validator: node.voting_power > 0,
+                        network_keypair: NetworkKeypair::generate_ed25519(),
                     },
                 )
             })
@@ -154,6 +159,7 @@ impl NodeRunner<TestContext> for TestRunner {
             start_height: Some(node_info.start_height),
             middleware: Some(Arc::clone(&node_info.middleware)),
             validator: node_info.validator,
+            network_keypair: Some(node_info.network_keypair.clone()),
         };
 
         app.start().await
@@ -213,7 +219,16 @@ impl TestRunner {
                                         .params
                                         .exclude_from_persistent_peers
                                         .contains(&((*j + 1) as u64)))
-                            .map(|j| transport.multiaddr("127.0.0.1", self.consensus_base_port + j))
+                            .map(|j| {
+                                let node_id = j + 1;
+                                let peer_id = self.nodes_info[&node_id]
+                                    .network_keypair
+                                    .public()
+                                    .to_peer_id();
+                                transport
+                                    .multiaddr("127.0.0.1", self.consensus_base_port + j)
+                                    .with(multiaddr::Protocol::P2p(peer_id))
+                            })
                             .collect()
                     },
                     ..Default::default()

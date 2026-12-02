@@ -48,7 +48,7 @@ fn handle_effect(
         VerifyPolkaCertificate(_, _, _, r) => r.resume_with(Ok(())),
         VerifyRoundCertificate(_, _, _, r) => r.resume_with(Ok(())),
         VerifyCommitCertificate(_, _, _, r) => r.resume_with(Ok(())),
-        SignVote(vote, r) => r.resume_with(SignedVote::new(vote, Signature::test())),
+        SignVote(vote, r) => r.resume_with(Some(SignedVote::new(vote, Signature::test()))),
         WalAppend(_, entry, r) => {
             cap.wal.push(entry);
             r.resume_with(())
@@ -103,25 +103,6 @@ fn precommit(addr: Address, round: u32, value_id: NilOrVal<ValueId>) -> SignedVo
         Vote::new_precommit(Height::new(1), Round::new(round), value_id, addr),
         Signature::test(),
     )
-}
-
-#[test]
-fn round_certificate_reconstructs_votes_of_either_type() {
-    let value_id = Value::new(0x37a5).id();
-    let expected = vec![
-        prevote(Address::new([1; 20]), 0, NilOrVal::Val(value_id)),
-        precommit(Address::new([2; 20]), 0, NilOrVal::Nil),
-    ];
-    let certificate = RoundCertificate::new_from_votes(
-        Height::new(1),
-        Round::new(0),
-        RoundCertificateType::Precommit,
-        expected.clone(),
-    );
-
-    let context = TestContext::new();
-    let reconstructed: Vec<_> = certificate.votes(&context).collect();
-    assert_eq!(reconstructed, expected);
 }
 
 fn polka_certificate(
@@ -187,7 +168,6 @@ impl Fixture {
         fixture.drive(vec![Input::StartHeight(
             Height::new(1),
             vs,
-            false,
             None,
             Default::default(),
         )]);

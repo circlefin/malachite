@@ -272,9 +272,9 @@ A brief description of each message can be found below:
 | `ReceivedProposalPart` | Notifies the application that consensus has received a proposal part over the network. Carries `from` (delivering peer, for per-peer resource limits) and `published_by` (declared publisher, for grouping multi-part streams). If this part completes the full proposal, the application MUST respond with the complete proposed value. Otherwise, it MUST respond with `None`. |                                                                                                                                                                                                                    |
 | `GetValidatorSet`      | Requests the validator set for a specific height.                                                                                                                                                                                                                                                                                                                                                                                          |
 | `Decided`              | Notifies the application that consensus has decided on a value. This message includes a commit certificate containing the ID of the value that was decided on, the height and round at which it was decided, and the aggregated signatures of the validators that committed to it. The application MUST commit the decision and reply to acknowledge it (`reply.send(())`). After acknowledging, the application MUST wait for `Finalized` before instructing consensus to start the next height. |
-| `Finalized`            | Notifies the application that a height has been finalized after the finalization period elapsed. The certificate may carry additional precommits collected during that period, and the message also includes any misbehavior evidence observed since `Decided`. The application MUST reply with a `Next` value — `Next::Start` to advance to the next height, or `Next::Restart` if the application could not commit and wants consensus to redo the height. If the application does not reply, consensus will stall.                                                                                                                                                                                                                                                                                                                            |
+| `Finalized`            | Notifies the application that a height has been finalized after the finalization period elapsed. The certificate may carry additional precommits collected during that period, and the message also includes any misbehavior evidence observed since `Decided`. Once the application has committed the decided value, it MUST reply with the parameters of the next height. If it cannot commit, it should halt instead of replying. If the application does not reply, consensus will stall.                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `GetDecidedValue`      | Requests a previously decided value from the application's storage. The application MUST respond with that value if available, or `None` otherwise.                                                                                                                                                                                                                                                                                        |
-| `ProcessSyncedValue`   | Notifies the application that a value has been synced from the network. This may happen when the node is catching up with the network. The application MUST reply with a `SyncedValueOutcome`: `Verdict` with the decoded value, `PeerFault` for a peer-attributable fault (e.g. undecodable bytes), or `LocalTransientError` for a local/transient failure.                                                                                                |
+| `ProcessSyncedValue`   | Notifies the application that a value has been synced from the network. This may happen when the node is catching up with the network. The application MUST reply with a `SyncedValueOutcome`: `Verdict` with the decoded value, `PeerFault` for a peer-attributable fault (e.g. undecodable bytes, or an id that differs from `certificate_value_id`), or `LocalTransientError` for a local/transient failure.                                          |
 | `PeerJoined`  | Notifies the application that a peer has joined our local view of the network. In a gossip network, there is no guarantee that we will ever see all peers, as we are typically only connected to a subset of the network (i.e. in our mesh).                                                                                                                                                                                                                                                                                   |
 |`PeerLeft`  | Notifies the application that a peer has left our local view of the network. In a gossip network, there is no guarantee that this means that this peer has left the whole network altogether, just that it is not part of the subset of the network that we are connected to (i.e. our mesh).                                                                                                                                                                                                                                                                                  |
 
@@ -1024,7 +1024,7 @@ sequenceDiagram
    Consensus->>Application: ConsensusReady
    activate Application
    note right of Application: Find start height
-   Application-->>Consensus: (Re)StartHeight
+   Application-->>Consensus: StartHeight
    deactivate Application
    end
 
@@ -1078,8 +1078,8 @@ sequenceDiagram
    else
    Consensus->>Application: Finalized
    activate Application
-   note right of Application: Persist finalized certificate<br>Decide whether to advance or restart
-   Application->>Consensus: Next::Start / Next::Restart
+   note right of Application: Persist finalized certificate
+   Application->>Consensus: StartHeight
    deactivate Application
    else
    Consensus->>Application: ProcessSyncedValue
@@ -1386,35 +1386,40 @@ to decode it from its wire format and send back the decoded value to consensus.
                 round,
                 proposer,
                 value_bytes,
+                certificate_value_id,
                 reply,
             } => {
                 info!(%height, %round, "Processing synced value");
 
                 let value = decode_value(value_bytes);
-                let proposed_value = ProposedValue {
-                    height,
-                    round,
-                    valid_round: Round::Nil,
-                    proposer,
-                    value,
-                    validity: Validity::Valid,
+
+                // Reply with how the value was processed. The bytes must decode to
+                // the value the commit certificate covers; anything else is a fault
+                // of the peer that served them. Here decoding always succeeds, so
+                // there is no undecodable case to report; a real application would
+                // also reply with `SyncedValueOutcome::LocalTransientError` on a
+                // local/transient failure so the peer is not penalized.
+                let outcome = if value.id() == certificate_value_id {
+                    let proposed_value = ProposedValue {
+                        height,
+                        round,
+                        valid_round: Round::Nil,
+                        proposer,
+                        value,
+                        validity: Validity::Valid,
+                    };
+
+                    state
+                        .store
+                        .store_undecided_proposal(proposed_value.clone())
+                        .await?;
+
+                    SyncedValueOutcome::Verdict(proposed_value)
+                } else {
+                    SyncedValueOutcome::PeerFault
                 };
 
-                state
-                    .store
-                    .store_undecided_proposal(proposed_value.clone())
-                    .await?;
-
-                // Reply with how the value was processed. Here decoding always
-                // succeeds, so we return a `Verdict`. A real application would
-                // reply with `SyncedValueOutcome::PeerFault` if the bytes are a
-                // peer-attributable fault (e.g. undecodable), or
-                // `SyncedValueOutcome::LocalTransientError` on a local/transient
-                // failure so the peer is not penalized.
-                if reply
-                    .send(SyncedValueOutcome::Verdict(proposed_value))
-                    .is_err()
-                {
+                if reply.send(outcome).is_err() {
                     error!("Failed to send ProcessSyncedValue reply");
                 }
             }
@@ -1457,18 +1462,13 @@ the height was decided. Advancing to the next height happens later, in response 
 
 After the finalization period elapses, the engine will then send `Finalized`. This message
 carries the final commit certificate (which may include additional precommits collected during the finalization
-period) and any misbehavior evidence observed since the decision. In response, the application replies with a
-`Next` value to instruct consensus to either start the next height or restart the current one.
+period) and any misbehavior evidence observed since the decision. In response, the application replies with
+the parameters of the next height, and consensus starts the height after the finalized one. The application replies
+only once the decided value is durably committed.
 
-If the finalization step fails on the application side, we can ask consensus to re-run for the same height by replying
-with `Next::Restart`.
-
-> **Warning**
-> Restarting a height should be used with extreme caution as it can lead to safety violations:
-> 1. The application must clean all state associated with the height for which finalization has failed.
-> 2. Since consensus resets its Write-Ahead Log, the node may equivocate on proposals and votes
->    for the restarted height, potentially violating protocol safety.
-> 3. The application MUST reply to the `Finalized` message; if it does not, consensus will stall.
+If the finalization step fails on the application side, the application should halt rather than reply.
+As long as the node keeps running, the application MUST reply to the `Finalized` message; if it does not,
+consensus will stall.
 
 ```rust
     AppMsg::Finalized {
@@ -1487,26 +1487,15 @@ with `Next::Restart`.
         match state.finalize(certificate).await {
             Ok(_) => {
                 if reply
-                    .send(Next::Start(
-                        state.current_height,
-                        state.get_validator_set(state.current_height).clone(),
-                    ))
+                    .send(state.get_validator_set(state.current_height).clone())
                     .is_err()
                 {
-                    error!("Failed to send Next::Start reply");
+                    error!("Failed to send StartHeight reply");
                 }
             }
-            Err(_) => {
-                error!("Finalize failed, restarting height {}", state.current_height);
-                if reply
-                    .send(Next::Restart(
-                        state.current_height,
-                        state.get_validator_set(state.current_height).clone(),
-                    ))
-                    .is_err()
-                {
-                    error!("Failed to send Next::Restart reply");
-                }
+            Err(e) => {
+                error!("Finalize failed at height {}: {e}", state.current_height);
+                return Err(e.into());
             }
         }
         sleep(Duration::from_millis(500)).await;
@@ -1782,13 +1771,25 @@ impl CanMakePrivateKeyFile for App {
 }
 
 impl CanMakeConfig for App {
-    fn make_config(index: usize, total: usize, settings: MakeConfigSettings) -> Self::Config {
-        make_config(index, total, settings)
+    fn make_config(
+        index: usize,
+        total: usize,
+        settings: MakeConfigSettings,
+        peer_ids: &[malachitebft_test::traits::PeerId],
+    ) -> Self::Config {
+        make_config(index, total, settings, peer_ids)
     }
 }
 
 /// Generate configuration for node "index" out of "total" number of nodes.
-fn make_config(index: usize, total: usize, settings: MakeConfigSettings) -> Config {
+///
+/// `peer_ids[j]` is embedded as `/p2p/<peer_id>` in `persistent_peers`.
+fn make_config(
+    index: usize,
+    total: usize,
+    settings: MakeConfigSettings,
+    peer_ids: &[malachitebft_test::traits::PeerId],
+) -> Config {
     use itertools::Itertools;
     use rand::seq::IteratorRandom;
     use rand::Rng;
@@ -1800,6 +1801,15 @@ fn make_config(index: usize, total: usize, settings: MakeConfigSettings) -> Conf
 
     let consensus_port = CONSENSUS_BASE_PORT + index;
     let metrics_port = METRICS_BASE_PORT + index;
+
+    let peer_addr = |j: usize| {
+        let base = settings
+            .transport
+            .multiaddr("127.0.0.1", CONSENSUS_BASE_PORT + j);
+        format!("{base}/p2p/{}", peer_ids[j])
+            .parse()
+            .expect("valid multiaddr with peer id")
+    };
 
     Config {
         moniker: format!("app-{}", index),
@@ -1823,23 +1833,11 @@ fn make_config(index: usize, total: usize, settings: MakeConfigSettings) -> Conf
                         .filter(|j| *j != index)
                         .choose_multiple(&mut rng, count);
 
-                    peers
-                        .iter()
-                        .unique()
-                        .map(|index| {
-                            settings
-                                .transport
-                                .multiaddr("127.0.0.1", CONSENSUS_BASE_PORT + index)
-                        })
-                        .collect()
+                    peers.iter().unique().map(|j| peer_addr(*j)).collect()
                 } else {
                     (0..total)
                         .filter(|j| *j != index)
-                        .map(|j| {
-                            settings
-                                .transport
-                                .multiaddr("127.0.0.1", CONSENSUS_BASE_PORT + j)
-                        })
+                        .map(peer_addr)
                         .collect()
                 },
                 discovery: settings.discovery,

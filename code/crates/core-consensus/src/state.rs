@@ -1,46 +1,19 @@
 use std::collections::BTreeMap;
-use std::fmt;
 use std::time::{Duration, Instant};
 use tracing::info;
 
 use malachitebft_core_driver::Driver;
 
+use crate::admission::{
+    self, PerRoundCapView, ProposedValueStorage, ProposedValueStorageError, ValueAdmission,
+};
 use crate::full_proposal::{FullProposal, FullProposalKeeper, StoreProposalResult};
 use crate::input::Input;
 use crate::params::Params;
 use crate::prelude::*;
 use crate::types::ProposedValue;
-use crate::util::bounded_queue::BoundedQueue;
+use crate::util::bounded_queue::{BoundedQueue, PushRejection};
 use crate::wal_replay_index::ReplayIndex;
-
-/// Where an admitted proposed value is retained in the full-proposal keeper.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProposedValueStorage {
-    /// Retain the value at its source round and pair it with matching proposals at this height.
-    SourceRoundAndMatchingEntries,
-    /// Retain the value at a round where it has a polka certificate. Only the certified value can
-    /// grow that round's bucket through this path, and at most one value can hold a polka per round,
-    /// so the bucket retains at most `MAX_PROPOSALS_PER_ROUND + 1` entries.
-    PolkaRoundOnly(Round),
-    /// Update matching entries across the height without growing the source-round bucket.
-    MatchingEntriesOnly,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProposedValueStorageError {
-    /// The source-round bucket is full, and no matching entry or polka certificate is available.
-    NoBoundedPlacement,
-}
-
-impl fmt::Display for ProposedValueStorageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoBoundedPlacement => f.write_str(
-                "the source-round bucket is full, and no matching entry or polka certificate is available",
-            ),
-        }
-    }
-}
 
 /// Whether a stored proposal must be persisted in the write-ahead log.
 #[must_use]
@@ -77,6 +50,10 @@ where
 
     /// Last precommit broadcasted by this node
     pub last_signed_precommit: Option<SignedVote<Ctx>>,
+
+    /// The latest vote of the current round that the signer did not produce. The rebroadcast
+    /// timeout asks the signer for it again.
+    pub pending_vote: Option<Ctx::Vote>,
 
     /// Target time for the current height
     pub target_time: Option<Duration>,
@@ -147,6 +124,7 @@ where
             full_proposal_keeper: Default::default(),
             last_signed_prevote: None,
             last_signed_precommit: None,
+            pending_vote: None,
             target_time: None,
             vote_extension_policy: VoteExtensionPolicy::default(),
             height_start_time: None,
@@ -281,30 +259,6 @@ where
         self.driver.votes_mut().detect_equivocation(vote)
     }
 
-    fn polka_certificate_round_for_value(
-        &self,
-        height: Ctx::Height,
-        preferred_round: Round,
-        value_id: &ValueId<Ctx>,
-    ) -> Option<Round> {
-        if self
-            .polka_certificate(preferred_round, value_id)
-            .is_some_and(|certificate| certificate.height == height)
-        {
-            return Some(preferred_round);
-        }
-
-        self.driver
-            .votes()
-            .all_rounds()
-            .keys()
-            .copied()
-            .find(|round| {
-                self.polka_certificate(*round, value_id)
-                    .is_some_and(|certificate| certificate.height == height)
-            })
-    }
-
     pub fn full_proposal_at_round_and_value(
         &self,
         height: &Ctx::Height,
@@ -373,6 +327,35 @@ where
             && self.polka_certificate(round, value_id).is_none()
     }
 
+    /// A snapshot of what consensus would keep at the per-round cap at the current height, for
+    /// [`ValueAdmission::admit`].
+    ///
+    /// While the write-ahead log is being replayed, the snapshot admits every value: replay is
+    /// still rebuilding the entries and certificates the cap reads.
+    pub fn value_admission(&self) -> ValueAdmission<Ctx> {
+        if self.is_replaying_wal() {
+            return ValueAdmission::default();
+        }
+
+        let height = self.height();
+        let polkas = self
+            .driver
+            .votes()
+            .all_rounds()
+            .iter()
+            .filter_map(|(round, per_round)| {
+                let certificate = per_round.polka_certificate()?;
+                (certificate.height == height).then(|| (*round, certificate.value_id.clone()))
+            })
+            .collect();
+
+        ValueAdmission::new(
+            height,
+            self.full_proposal_keeper.value_ids_at(height),
+            polkas,
+        )
+    }
+
     /// Select where to retain a proposed value, or reject it if no bounded placement exists.
     pub(crate) fn proposed_value_storage(
         &self,
@@ -380,23 +363,7 @@ where
         round: Round,
         value_id: &ValueId<Ctx>,
     ) -> Result<ProposedValueStorage, ProposedValueStorageError> {
-        if !self
-            .full_proposal_keeper
-            .would_append_distinct(height, round, value_id)
-        {
-            return Ok(ProposedValueStorage::SourceRoundAndMatchingEntries);
-        }
-
-        if self
-            .full_proposal_keeper
-            .has_matching_entry(height, value_id)
-        {
-            return Ok(ProposedValueStorage::MatchingEntriesOnly);
-        }
-
-        self.polka_certificate_round_for_value(height, round, value_id)
-            .map(ProposedValueStorage::PolkaRoundOnly)
-            .ok_or(ProposedValueStorageError::NoBoundedPlacement)
+        admission::proposed_value_storage(self, height, round, value_id)
     }
 
     /// Store a proposal and report whether it must be persisted in the write-ahead log.
@@ -530,6 +497,7 @@ where
         self.full_proposal_keeper.clear();
         self.last_signed_prevote = None;
         self.last_signed_precommit = None;
+        self.pending_vote = None;
         self.target_time = target_time;
         self.vote_extension_policy = vote_extension_policy;
         self.height_start_time = Some(Instant::now());
@@ -546,7 +514,34 @@ where
 
     /// Queue an input for later processing, only keep inputs for the highest height seen so far.
     pub fn buffer_input(&mut self, height: Ctx::Height, input: Input<Ctx>, _metrics: &Metrics) {
-        self.input_queue.push(height, input);
+        let (kind, round) = match &input {
+            Input::Vote(vote) => ("vote", vote.round()),
+            Input::Proposal(proposal) => ("proposal", proposal.round()),
+            Input::ProposedValue(value, _) => ("proposed_value", value.round),
+            Input::Abstained(_, round) => ("abstained", *round),
+            Input::StartHeight(..)
+            | Input::PolkaCertificate(_)
+            | Input::RoundCertificate(_)
+            | Input::Propose(_)
+            | Input::TimeoutElapsed(_)
+            | Input::SyncValueResponse(_) => ("other", Round::Nil),
+        };
+
+        let cause = match self.input_queue.push(height, input) {
+            Ok(()) => None,
+            Err(PushRejection::PerKeyFull) => Some("per_height_capacity"),
+            Err(PushRejection::QueueFull) => Some("queue_height_capacity"),
+        };
+
+        if let Some(cause) = cause {
+            warn!(
+                %height,
+                %round,
+                kind,
+                cause,
+                "Dropped input from the consensus input queue"
+            );
+        }
 
         #[cfg(feature = "metrics")]
         {
@@ -634,6 +629,50 @@ where
 
     pub fn round_certificate(&self) -> Option<&EnterRoundCertificate<Ctx>> {
         self.driver.round_certificate.as_ref()
+    }
+}
+
+impl<Ctx> PerRoundCapView<Ctx> for State<Ctx>
+where
+    Ctx: Context,
+{
+    fn would_append_distinct(
+        &self,
+        height: Ctx::Height,
+        round: Round,
+        value_id: &ValueId<Ctx>,
+    ) -> bool {
+        self.full_proposal_keeper
+            .would_append_distinct(height, round, value_id)
+    }
+
+    fn has_matching_entry(&self, height: Ctx::Height, value_id: &ValueId<Ctx>) -> bool {
+        self.full_proposal_keeper
+            .has_matching_entry(height, value_id)
+    }
+
+    fn polka_round(
+        &self,
+        height: Ctx::Height,
+        preferred_round: Round,
+        value_id: &ValueId<Ctx>,
+    ) -> Option<Round> {
+        if self
+            .polka_certificate(preferred_round, value_id)
+            .is_some_and(|certificate| certificate.height == height)
+        {
+            return Some(preferred_round);
+        }
+
+        self.driver
+            .votes()
+            .all_rounds()
+            .keys()
+            .copied()
+            .find(|round| {
+                self.polka_certificate(*round, value_id)
+                    .is_some_and(|certificate| certificate.height == height)
+            })
     }
 }
 

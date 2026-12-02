@@ -15,6 +15,10 @@ impl DiscoveryClient for dummy::Behaviour {
         std::iter::empty()
     }
 
+    fn peer_score(&self, _peer: &PeerId) -> Option<f64> {
+        None
+    }
+
     fn send_request(&mut self, _peer_id: &PeerId, _req: Request) -> OutboundRequestId {
         unreachable!()
     }

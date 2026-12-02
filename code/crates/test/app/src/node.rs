@@ -21,7 +21,8 @@ use malachitebft_test::byzantine::ByzantineMiddleware;
 use malachitebft_test::codec::proto::ProtobufCodec;
 use malachitebft_test::node::{Node, NodeHandle};
 use malachitebft_test::traits::{
-    CanGeneratePrivateKey, CanMakeConfig, CanMakeGenesis, CanMakePrivateKeyFile, MakeConfigSettings,
+    CanGeneratePrivateKey, CanMakeConfig, CanMakeGenesis, CanMakePrivateKeyFile,
+    MakeConfigSettings, PeerId,
 };
 
 use malachitebft_test::middleware::{DefaultMiddleware, Middleware};
@@ -71,12 +72,21 @@ pub struct App {
     /// When true, the node signs a validator proof and advertises a validator identity.
     /// When false, the node starts without a validator identity.
     pub validator: bool,
+    /// Pre-generated network keypair (used by integration tests to build persistent_peers with PeerId).
+    ///
+    /// `App`'s network identity is independent of the validator key so integration tests can
+    /// pin a peer's `PeerId` before the node starts. Contrast with `CliApp`, whose network
+    /// identity *is* the validator key (see `CliApp::start`).
+    pub network_keypair: Option<Keypair>,
 }
 
 impl App {
     #[allow(dead_code)]
     fn get_network_keypair(&self) -> Keypair {
-        // Separate network identity
+        if let Some(ref kp) = self.network_keypair {
+            return kp.clone();
+        }
+        // No keypair pinned: generate a fresh, validator-independent network identity.
         let rng = rand::thread_rng();
         let net_pk = self.generate_private_key(rng);
         Keypair::ed25519_from_bytes(net_pk.inner().to_bytes()).unwrap()
@@ -106,7 +116,10 @@ impl Node for App {
     }
 
     fn get_signer(&self, private_key: PrivateKey) -> Ed25519Signer {
-        Ed25519Signer::new(private_key)
+        match &self.middleware {
+            Some(middleware) => Ed25519Signer::with_middleware(private_key, Arc::clone(middleware)),
+            None => Ed25519Signer::new(private_key),
+        }
     }
 
     fn get_address(&self, pk: &PublicKey) -> Address {
@@ -192,7 +205,7 @@ impl Node for App {
         };
 
         let ctx = TestContext::with_middleware(middleware.clone());
-        let keypair = self.get_network_keypair(); // Separate network identity
+        let keypair = self.get_network_keypair();
         let genesis = self.load_genesis()?;
         let wal_path = self.get_home_dir().join("wal").join("consensus.wal");
 
@@ -326,6 +339,9 @@ impl Node for App {
 
 /// Application struct used by the CLI entry point.
 /// Configuration and keys are loaded from files on disk.
+///
+/// Unlike `App`, `CliApp` has no separate network identity: its network `PeerId` is derived
+/// from the validator private key (see `CliApp::start`).
 #[derive(Clone)]
 pub struct CliApp {
     pub home_dir: PathBuf,
@@ -402,9 +418,7 @@ impl Node for CliApp {
         let ctx = TestContext::new();
         let genesis = self.load_genesis()?;
 
-        // Generate a separate network keypair (distinct from the validator signing key)
-        let net_pk = self.generate_private_key(rand::thread_rng());
-        let keypair = Keypair::ed25519_from_bytes(net_pk.inner().to_bytes()).unwrap();
+        let keypair = self.get_keypair(private_key.clone());
 
         let identity = if self.validator {
             let signer = self.get_signer(private_key.clone());
@@ -530,8 +544,13 @@ impl CanMakePrivateKeyFile for App {
 }
 
 impl CanMakeConfig for App {
-    fn make_config(index: usize, total: usize, settings: MakeConfigSettings) -> Self::Config {
-        make_config(index, total, settings)
+    fn make_config(
+        index: usize,
+        total: usize,
+        settings: MakeConfigSettings,
+        peer_ids: &[PeerId],
+    ) -> Self::Config {
+        make_config(index, total, settings, peer_ids)
     }
 }
 
@@ -563,21 +582,45 @@ impl CanMakePrivateKeyFile for CliApp {
 }
 
 impl CanMakeConfig for CliApp {
-    fn make_config(index: usize, total: usize, settings: MakeConfigSettings) -> Self::Config {
-        make_config(index, total, settings)
+    fn make_config(
+        index: usize,
+        total: usize,
+        settings: MakeConfigSettings,
+        peer_ids: &[PeerId],
+    ) -> Self::Config {
+        make_config(index, total, settings, peer_ids)
     }
 }
 
 /// Generate configuration for node "index" out of "total" number of nodes.
-fn make_config(index: usize, total: usize, settings: MakeConfigSettings) -> Config {
+fn make_config(
+    index: usize,
+    total: usize,
+    settings: MakeConfigSettings,
+    peer_ids: &[PeerId],
+) -> Config {
     use itertools::Itertools;
     use rand::seq::IteratorRandom;
 
     const CONSENSUS_BASE_PORT: usize = 27000;
     const METRICS_BASE_PORT: usize = 29000;
 
+    assert!(
+        peer_ids.len() == total || (total == 1 && peer_ids.is_empty()),
+        "peer_ids length ({}) must equal total ({}) or be empty for a single-node config",
+        peer_ids.len(),
+        total
+    );
+
     let consensus_port = CONSENSUS_BASE_PORT + index;
     let metrics_port = METRICS_BASE_PORT + index;
+
+    let peer_addr = |j: usize| {
+        let base = settings
+            .transport
+            .multiaddr("127.0.0.1", CONSENSUS_BASE_PORT + j);
+        base.with(multiaddr::Protocol::P2p(peer_ids[j]))
+    };
 
     Config {
         moniker: format!("test-{index}"),
@@ -599,24 +642,9 @@ fn make_config(index: usize, total: usize, settings: MakeConfigSettings) -> Conf
                         .filter(|j| *j != index)
                         .choose_multiple(&mut rng, count);
 
-                    peers
-                        .iter()
-                        .unique()
-                        .map(|index| {
-                            settings
-                                .transport
-                                .multiaddr("127.0.0.1", CONSENSUS_BASE_PORT + index)
-                        })
-                        .collect()
+                    peers.iter().unique().map(|j| peer_addr(*j)).collect()
                 } else {
-                    (0..total)
-                        .filter(|j| *j != index)
-                        .map(|j| {
-                            settings
-                                .transport
-                                .multiaddr("127.0.0.1", CONSENSUS_BASE_PORT + j)
-                        })
-                        .collect()
+                    (0..total).filter(|j| *j != index).map(peer_addr).collect()
                 },
                 discovery: settings.discovery,
                 persistent_peers_only: settings.persistent_peers_only,

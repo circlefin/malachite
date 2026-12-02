@@ -93,7 +93,8 @@ impl<Ctx: Context> Default for Entry<Ctx> {
 #[must_use]
 #[derive_where(Clone, Debug)]
 pub enum StoreProposalResult<Ctx: Context> {
-    /// The proposal was stored as a new entry, or it upgraded an existing entry to `Full`.
+    /// The proposal was stored, as a new entry or by completing an entry that held only its value,
+    /// and no proposal with a different value id was already present for this `(height, round)`.
     Stored,
     /// The proposal message was already stored and was ignored.
     DuplicateIgnored,
@@ -109,15 +110,17 @@ pub enum StoreProposalResult<Ctx: Context> {
         existing: SignedProposal<Ctx>,
         conflicting: SignedProposal<Ctx>,
     },
-    /// The proposal was stored as a new entry, and at least one proposal with a different value id
-    /// was already present for this `(height, round)`, so the same proposer has equivocated.
+    /// The proposal was stored, as a new entry or by completing an entry that held only its value,
+    /// and at least one proposal with a different value id was already present for this
+    /// `(height, round)`, so the same proposer has equivocated.
     ///
     /// Unlike [`StoreProposalResult::Equivocation`], every entry is retained: they reference
     /// distinct value ids, so each can still be paired with its value.
     StoredWithEquivocation {
         /// Every proposal already stored for this `(height, round)`. Each one forms a provable
         /// equivocation pair with `conflicting`, so all are reported and the evidence map decides
-        /// which to retain. More than one is possible once a cap-exempt entry joins a full bucket.
+        /// which to retain. More than one is possible once a bucket holds several proposals, e.g.
+        /// after a cap-exempt entry joins a full bucket.
         existing: Vec<SignedProposal<Ctx>>,
         conflicting: SignedProposal<Ctx>,
     },
@@ -338,7 +341,8 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
                 // We have seen values and/ or proposals for this height and round.
                 // Iterate over the vector of full proposals and determine if a new entry needs
                 // to be appended or an existing one has to be modified.
-                for entry in entries.iter_mut() {
+                let mut matching_value = None;
+                for (index, entry) in entries.iter().enumerate() {
                     match entry {
                         Entry::Full(full_proposal) => {
                             if full_proposal.proposal.value().id() == new_proposal.value().id() {
@@ -359,12 +363,8 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
                         }
                         Entry::ValueOnly(value, _validity) => {
                             if value == new_proposal.value() {
-                                // Found a matching value. Add the proposal
-                                replace_with!(entry, Entry::ValueOnly(value, validity) => {
-                                    Entry::full(value, validity, new_proposal)
-                                });
-
-                                return StoreProposalResult::Stored;
+                                matching_value = Some(index);
+                                break;
                             }
                         }
                         Entry::ProposalOnly(proposal) => {
@@ -389,8 +389,12 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
                     }
                 }
 
-                // Append new partial proposal, unless the per-(height, round) cap is reached.
-                if !cap_exempt && entries.len() >= MAX_PROPOSALS_PER_ROUND {
+                // Append new partial proposal, unless the per-(height, round) cap is reached. A
+                // matching value is upgraded in place and does not grow the bucket.
+                if matching_value.is_none()
+                    && !cap_exempt
+                    && entries.len() >= MAX_PROPOSALS_PER_ROUND
+                {
                     warn!(
                         height = %key.0,
                         round = %key.1,
@@ -400,7 +404,7 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
                     return StoreProposalResult::CapReached;
                 }
 
-                // No entry holds this value id, so the bucket grows. Every proposal accepted at a
+                // No signed proposal holds this value id. Every proposal accepted at a
                 // `(height, round)` comes from that round's proposer, so every proposal already
                 // stored here carries a different value id from the same proposer: equivocation
                 // provable from the signatures alone, with no value needed. Entries holding only a
@@ -412,8 +416,19 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
                     .collect();
                 let conflicting = (!existing.is_empty()).then(|| new_proposal.clone());
 
-                let new_entry = self.new_entry(new_proposal);
-                self.keeper.entry(key).or_default().push(new_entry);
+                match matching_value {
+                    Some(index) => {
+                        let entry = &mut entries[index];
+                        debug_assert!(matches!(entry, Entry::ValueOnly(..)));
+                        replace_with!(entry, Entry::ValueOnly(value, validity) => {
+                            Entry::full(value, validity, new_proposal)
+                        });
+                    }
+                    None => {
+                        let new_entry = self.new_entry(new_proposal);
+                        self.keeper.entry(key).or_default().push(new_entry);
+                    }
+                }
 
                 match conflicting {
                     Some(conflicting) => StoreProposalResult::StoredWithEquivocation {
@@ -613,6 +628,15 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
         self.keeper.clear();
     }
 
+    /// The value ids of the entries at each round of `height`.
+    pub(crate) fn value_ids_at(&self, height: Ctx::Height) -> BTreeMap<Round, Vec<ValueId<Ctx>>> {
+        self.entries_at(height)
+            .map(|((_, round), entries)| {
+                (*round, entries.iter().filter_map(Entry::value_id).collect())
+            })
+            .collect()
+    }
+
     /// Returns an iterator over all entries at a given height, across all rounds.
     fn entries_at(
         &self,
@@ -638,12 +662,7 @@ impl<Ctx: Context> FullProposalKeeper<Ctx> {
 mod tests {
     use super::*;
 
-    use futures::executor::block_on;
-    use malachitebft_signing::Signer;
-    use malachitebft_test::utils::validators::make_validators;
-    use malachitebft_test::{
-        Address, Ed25519Signer, Height, Proposal as TestProposal, TestContext, Value,
-    };
+    use malachitebft_test::{Address, Height, TestContext, Value};
 
     fn addr() -> Address {
         Address::new([0; 20])
@@ -669,65 +688,6 @@ mod tests {
         height: Height,
     ) -> Vec<(Height, Round)> {
         keeper.entries_at_mut(height).map(|(k, _)| *k).collect()
-    }
-
-    fn signed_proposal(
-        signer: &Ed25519Signer,
-        address: Address,
-        round: u32,
-        value: u64,
-        pol_round: i64,
-    ) -> SignedProposal<TestContext> {
-        let proposal = TestProposal::new(
-            Height::new(1),
-            Round::new(round),
-            Value::new(value),
-            Round::from(pol_round),
-            address,
-        );
-        block_on(signer.sign_proposal(proposal)).unwrap()
-    }
-
-    #[test]
-    fn matching_only_value_completes_proposal_without_growing_source_bucket() {
-        let [(v, sk)] = make_validators([1]);
-        let signer = Ed25519Signer::new(sk);
-        let address = v.address;
-        let height = Height::new(1);
-        let source_round = Round::new(0);
-        let proposal_round = Round::new(1);
-        let value = MAX_PROPOSALS_PER_ROUND as u64;
-        let mut keeper = FullProposalKeeper::<TestContext>::new();
-
-        for source_value in 0..MAX_PROPOSALS_PER_ROUND as u64 {
-            let _ = keeper.store_proposal(
-                signed_proposal(&signer, address, 0, source_value, -1),
-                false,
-            );
-        }
-        let _ = keeper.store_proposal(signed_proposal(&signer, address, 1, value, 0), false);
-
-        let proposed_value = ProposedValue {
-            height,
-            round: source_round,
-            valid_round: Round::Nil,
-            proposer: address,
-            value: Value::new(value),
-            validity: Validity::Valid,
-        };
-        keeper.store_value_in_matching_entries(&proposed_value);
-
-        let buckets = keeper
-            .entries_at(height)
-            .map(|((_, round), entries)| (*round, entries.len()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            buckets,
-            vec![(source_round, MAX_PROPOSALS_PER_ROUND), (proposal_round, 1)]
-        );
-        assert!(keeper
-            .full_proposal_at_round_and_value(&height, proposal_round, &Value::new(value).id())
-            .is_some());
     }
 
     // --- entries_at ---
@@ -971,3 +931,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "full_proposal_cases.rs"]
+mod full_proposal_cases;

@@ -1,10 +1,11 @@
 //! Utility functions for spawning the actor system and connecting it to the application.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use eyre::{eyre, Result};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::Span;
 
@@ -12,9 +13,9 @@ use malachitebft_engine::consensus::{Consensus, ConsensusCodec, ConsensusParams,
 use malachitebft_engine::host::HostRef;
 use malachitebft_engine::network::{Network, NetworkRef};
 use malachitebft_engine::node::{Node, NodeRef};
-use malachitebft_engine::sync::{Params as SyncParams, Sync, SyncCodec, SyncMsg, SyncRef};
+use malachitebft_engine::sync::{Params as SyncParams, Sync, SyncCodec, SyncRef};
 use malachitebft_engine::util::events::TxEvent;
-use malachitebft_engine::util::output_port::OutputPort;
+use malachitebft_engine::util::value_admission::ValueAdmissionPublisher;
 use malachitebft_engine::wal::{Wal, WalCodec, WalRef};
 use malachitebft_network::{
     ChannelNames, Config as NetworkConfig, DiscoveryConfig, GossipSubConfig, NetworkIdentity,
@@ -32,10 +33,15 @@ use crate::types::ValuePayload;
 /// Spawned **first**, before any children, so its [`NodeRef`] can be threaded
 /// into actors that signal safety-critical failures (the WAL worker thread and
 /// the Consensus actor). Children link to it after they are spawned.
-pub async fn spawn_node_actor(metrics: Metrics) -> Result<(NodeRef, JoinHandle<()>)> {
+///
+/// Also returns the receiver for the Node's safety-hang state.
+pub async fn spawn_node_actor(
+    metrics: Metrics,
+) -> Result<(NodeRef, JoinHandle<()>, watch::Receiver<Option<String>>)> {
     let node = Node::new(metrics, tracing::Span::current());
+    let safety_hang = node.safety_hang_receiver();
     let (actor_ref, handle) = node.spawn().await?;
-    Ok((actor_ref, handle))
+    Ok((actor_ref, handle, safety_hang))
 }
 
 pub async fn spawn_network_actor<Ctx, Codec>(
@@ -73,9 +79,10 @@ pub async fn spawn_consensus_actor<Ctx>(
     network: NetworkRef<Ctx>,
     host: HostRef<Ctx>,
     wal: WalRef<Ctx>,
-    sync: Arc<OutputPort<SyncMsg<Ctx>>>,
+    sync: Arc<OnceLock<SyncRef<Ctx>>>,
     metrics: Metrics,
     tx_event: TxEvent<Ctx>,
+    value_admission: ValueAdmissionPublisher<Ctx>,
     node: NodeRef,
 ) -> Result<ConsensusRef<Ctx>>
 where
@@ -107,6 +114,7 @@ where
         sync,
         metrics,
         tx_event,
+        value_admission,
         node,
         Span::current(),
     )
@@ -291,6 +299,7 @@ fn make_network_config(cfg: &ConsensusConfig, value_sync_cfg: &ValueSyncConfig) 
             selector: match cfg.p2p.discovery.selector {
                 config::Selector::Kademlia => network::Selector::Kademlia,
                 config::Selector::Random => network::Selector::Random,
+                config::Selector::Score => network::Selector::Score,
             },
             num_outbound_peers: cfg.p2p.discovery.num_outbound_peers,
             num_inbound_peers: cfg.p2p.discovery.num_inbound_peers,

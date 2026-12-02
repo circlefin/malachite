@@ -52,9 +52,6 @@ impl DropReasonLabel {
 pub enum DropReason {
     /// The buffer was already at capacity.
     BufferFull,
-
-    /// The buffer was cleared because the height was restarted.
-    Restart,
 }
 
 /// Encoded by hand rather than derived: the derive emits the variant name
@@ -66,7 +63,52 @@ impl EncodeLabelValue for DropReason {
     ) -> Result<(), std::fmt::Error> {
         encoder.write_str(match self {
             DropReason::BufferFull => "buffer_full",
-            DropReason::Restart => "restart",
+        })
+    }
+}
+
+/// Label set for the `signing_refusals` metric.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct SigningRefusalLabel {
+    kind: RefusedMessage,
+}
+
+impl SigningRefusalLabel {
+    pub fn new(kind: RefusedMessage) -> Self {
+        Self { kind }
+    }
+}
+
+/// Label set for the `signing_errors` metric.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct SigningErrorLabel {
+    kind: RefusedMessage,
+}
+
+impl SigningErrorLabel {
+    pub fn new(kind: RefusedMessage) -> Self {
+        Self { kind }
+    }
+}
+
+/// The kind of message the signer refused, or failed, to sign.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum RefusedMessage {
+    Prevote,
+    Precommit,
+    Proposal,
+}
+
+/// Encoded by hand rather than derived, for the same reason as [`DropReason`].
+impl EncodeLabelValue for RefusedMessage {
+    fn encode(
+        &self,
+        encoder: &mut prometheus_client::encoding::LabelValueEncoder,
+    ) -> Result<(), std::fmt::Error> {
+        encoder.write_str(match self {
+            RefusedMessage::Prevote => "prevote",
+            RefusedMessage::Precommit => "precommit",
+            RefusedMessage::Proposal => "proposal",
         })
     }
 }
@@ -120,6 +162,12 @@ pub struct Inner {
     /// Time taken to verify a signature
     pub signature_verification_time: Histogram,
 
+    /// Number of messages the signer refused to sign, by message kind
+    pub signing_refusals: Family<SigningRefusalLabel, Counter>,
+
+    /// Number of messages the signer failed to sign, by message kind
+    pub signing_errors: Family<SigningErrorLabel, Counter>,
+
     /// Number of heights in the consensus input queue
     pub queue_heights: Gauge,
 
@@ -152,8 +200,7 @@ pub struct Inner {
     pub dropped_capped_proposed_values: Counter,
 
     /// Number of messages that were discarded instead of being delivered to
-    /// consensus, either because the buffer was full when they arrived or
-    /// because the height they were buffered for was restarted
+    /// consensus because the buffer was full when they arrived
     pub dropped_buffered_messages: Family<DropReasonLabel, Counter>,
 
     /// Internal state for measuring time taken for consensus
@@ -186,6 +233,8 @@ impl Metrics {
             // verification times and signing outliers up to the rebroadcast timeout.
             signature_signing_time: Histogram::new(exponential_buckets(0.0001, 2.0, 14)),
             signature_verification_time: Histogram::new(exponential_buckets(0.0001, 2.0, 14)),
+            signing_refusals: Family::default(),
+            signing_errors: Family::default(),
             queue_heights: Gauge::default(),
             queue_size: Gauge::default(),
             equivocation_votes: Counter::default(),
@@ -274,6 +323,18 @@ impl Metrics {
             );
 
             registry.register(
+                "signing_refusals",
+                "Number of messages the signer refused to sign, by message kind: prevote, precommit or proposal. Consensus abstains, and asks again for a vote at every rebroadcast timeout of the round, each counted here",
+                metrics.signing_refusals.clone(),
+            );
+
+            registry.register(
+                "signing_errors",
+                "Number of messages the signer failed to sign because it returned an error, by message kind: prevote, precommit or proposal. Consensus abstains, and asks again for a vote at every rebroadcast timeout of the round, each counted here",
+                metrics.signing_errors.clone(),
+            );
+
+            registry.register(
                 "queue_heights",
                 "Number of heights in the consensus input queue",
                 metrics.queue_heights.clone(),
@@ -329,7 +390,7 @@ impl Metrics {
 
             registry.register(
                 "dropped_buffered_messages",
-                "Number of messages that were discarded instead of being delivered to consensus, by drop reason: the buffer was full when the message arrived, or the height it was buffered for was restarted",
+                "Number of messages that were discarded instead of being delivered to consensus, by drop reason: the buffer was full when the message arrived",
                 metrics.dropped_buffered_messages.clone(),
             );
 
@@ -456,5 +517,61 @@ impl AtomicInstant {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prometheus_client::encoding::text::encode;
+    use prometheus_client::registry::Registry;
+
+    use super::*;
+
+    #[test]
+    fn signing_refusals_are_labelled_by_message_kind() {
+        let metrics = Metrics::new();
+        let mut registry = Registry::default();
+        registry.register("signing_refusals", "", metrics.signing_refusals.clone());
+
+        for (kind, label) in [
+            (RefusedMessage::Prevote, "prevote"),
+            (RefusedMessage::Precommit, "precommit"),
+            (RefusedMessage::Proposal, "proposal"),
+        ] {
+            metrics
+                .signing_refusals
+                .get_or_create(&SigningRefusalLabel::new(kind))
+                .inc();
+
+            let mut out = String::new();
+            encode(&mut out, &registry).unwrap();
+
+            let expected = format!("signing_refusals_total{{kind=\"{label}\"}} 1");
+            assert!(out.contains(&expected), "missing `{expected}` in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn signing_errors_are_labelled_by_message_kind() {
+        let metrics = Metrics::new();
+        let mut registry = Registry::default();
+        registry.register("signing_errors", "", metrics.signing_errors.clone());
+
+        for (kind, label) in [
+            (RefusedMessage::Prevote, "prevote"),
+            (RefusedMessage::Precommit, "precommit"),
+            (RefusedMessage::Proposal, "proposal"),
+        ] {
+            metrics
+                .signing_errors
+                .get_or_create(&SigningErrorLabel::new(kind))
+                .inc();
+
+            let mut out = String::new();
+            encode(&mut out, &registry).unwrap();
+
+            let expected = format!("signing_errors_total{{kind=\"{label}\"}} 1");
+            assert!(out.contains(&expected), "missing `{expected}` in:\n{out}");
+        }
     }
 }

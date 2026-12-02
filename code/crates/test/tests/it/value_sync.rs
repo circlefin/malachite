@@ -1,16 +1,16 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use bytesize::ByteSize;
-use eyre::bail;
 use rstest::rstest;
 
 use arc_malachitebft_test::middleware::{Middleware, RotateEpochValidators};
-use arc_malachitebft_test::{Height, TestContext};
+use arc_malachitebft_test::{Height, TestContext, Value};
 use malachitebft_config::ValuePayload;
-use malachitebft_core_consensus::ProposedValue;
 use malachitebft_core_types::{CommitCertificate, Round};
+use malachitebft_test_app::state::encode_value;
 
 use crate::{TestBuilder, TestParams};
 
@@ -410,84 +410,6 @@ pub async fn sync_only_fullnode_without_consensus(#[case] status_update_interval
             TestParams {
                 enable_value_sync: true,
                 parallel_requests: 3,
-                status_update_interval,
-                ..Default::default()
-            },
-        )
-        .await
-}
-
-#[derive(Debug)]
-struct ResetHeight {
-    reset_height: u64,
-    reset: AtomicBool,
-}
-
-impl ResetHeight {
-    fn new(reset_height: u64) -> Self {
-        Self {
-            reset_height,
-            reset: AtomicBool::new(false),
-        }
-    }
-}
-
-impl Middleware for ResetHeight {
-    fn on_commit(
-        &self,
-        _ctx: &TestContext,
-        certificate: &CommitCertificate<TestContext>,
-        proposal: &ProposedValue<TestContext>,
-    ) -> Result<(), eyre::Report> {
-        assert_eq!(certificate.height, proposal.height);
-
-        if certificate.height.as_u64() == self.reset_height
-            && !self.reset.swap(true, Ordering::SeqCst)
-        {
-            bail!("Simulating commit failure");
-        }
-
-        Ok(())
-    }
-}
-
-#[rstest]
-#[case::eager(Duration::ZERO)]
-#[case::interval(Duration::from_secs(1))]
-#[tokio::test]
-pub async fn reset_height(#[case] status_update_interval: Duration) {
-    const HEIGHT: u64 = 10;
-    const RESET_HEIGHT: u64 = 1;
-    let mut test = TestBuilder::<()>::new();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT * 2)
-        .success();
-
-    test.add_node()
-        .with_voting_power(10)
-        .start()
-        .wait_until(HEIGHT * 2)
-        .success();
-
-    test.add_node()
-        .with_voting_power(0)
-        .with_middleware(ResetHeight::new(RESET_HEIGHT))
-        .start_after(1, Duration::from_secs(10))
-        .wait_until(RESET_HEIGHT) // First time reaching height
-        .wait_until(RESET_HEIGHT)
-        .wait_until(HEIGHT)
-        .success();
-
-    test.build()
-        .run_with_params(
-            Duration::from_secs(30),
-            TestParams {
-                enable_value_sync: true,
-                parallel_requests: 3,
-                batch_size: 2,
                 status_update_interval,
                 ..Default::default()
             },
@@ -1061,6 +983,104 @@ pub async fn sync_recovers_from_decode_failure_ok(
     #[case] status_update_interval: Duration,
 ) {
     sync_recovers_from_decode_failure(TestParams {
+        value_payload,
+        status_update_interval,
+        ..Default::default()
+    })
+    .await
+}
+
+/// Middleware that replaces the bytes of a configurable number of synced values
+/// with the encoding of a value the commit certificate does not cover, and counts
+/// how many of those the application identified as a mismatch.
+#[derive(Debug, Clone)]
+struct ReplaceSyncedValueBytes {
+    remaining_replacements: Arc<AtomicU32>,
+    mismatches_detected: Arc<AtomicU32>,
+}
+
+impl Middleware for ReplaceSyncedValueBytes {
+    fn replace_synced_value_bytes(
+        &self,
+        _ctx: &TestContext,
+        _height: Height,
+        _round: Round,
+    ) -> Option<Bytes> {
+        take_one(&self.remaining_replacements).then(|| encode_value(&Value::new(u64::MAX)))
+    }
+
+    fn on_synced_value_id_mismatch(&self, _ctx: &TestContext, _height: Height, _round: Round) {
+        self.mismatches_detected.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Verifies that sync recovers when a peer serves bytes that the commit
+/// certificate does not cover. The application decodes the bytes, derives an id
+/// that differs from `certificate_value_id`, and replies with
+/// `SyncedValueOutcome::PeerFault`; the sync state machine then penalizes the peer
+/// and re-requests from a different one. The next synced value arrives intact,
+/// its id matches the certificate, and the node catches up.
+pub async fn sync_recovers_from_value_id_mismatch(params: TestParams) {
+    const HEIGHT: u64 = 6;
+    const CRASH_HEIGHT: u64 = 3;
+
+    let mut test = TestBuilder::<()>::new();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    test.add_node()
+        .with_voting_power(10)
+        .start()
+        .wait_until(HEIGHT)
+        .success();
+
+    // Node 3 crashes, resets DB, and restarts with a middleware that replaces the
+    // bytes of the first synced value. Sync re-requests from a different peer.
+    let mismatches_detected = Arc::new(AtomicU32::new(0));
+    let middleware = ReplaceSyncedValueBytes {
+        remaining_replacements: Arc::new(AtomicU32::new(1)),
+        mismatches_detected: Arc::clone(&mismatches_detected),
+    };
+
+    test.add_node()
+        .with_voting_power(5)
+        .with_middleware(middleware)
+        .start()
+        .wait_until(CRASH_HEIGHT)
+        .crash()
+        .reset_db()
+        .restart_after(Duration::from_secs(5))
+        .wait_until(HEIGHT)
+        .success();
+
+    test.build()
+        .run_with_params(
+            Duration::from_secs(60),
+            TestParams {
+                enable_value_sync: true,
+                ..params
+            },
+        )
+        .await;
+
+    // The application, not the engine's own check, is what identified the
+    // replaced bytes as not covered by the certificate.
+    assert_eq!(mismatches_detected.load(Ordering::SeqCst), 1);
+}
+
+#[rstest]
+#[case::proposal_and_parts_eager(ValuePayload::ProposalAndParts, Duration::ZERO)]
+#[case::proposal_and_parts_interval(ValuePayload::ProposalAndParts, Duration::from_secs(1))]
+#[tokio::test]
+pub async fn sync_recovers_from_value_id_mismatch_ok(
+    #[case] value_payload: ValuePayload,
+    #[case] status_update_interval: Duration,
+) {
+    sync_recovers_from_value_id_mismatch(TestParams {
         value_payload,
         status_update_interval,
         ..Default::default()

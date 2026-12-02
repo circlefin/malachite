@@ -3,7 +3,7 @@ use derive_where::derive_where;
 use malachitebft_core_types::*;
 
 use crate::types::{LivenessMsg, MisbehaviorEvidence, SignedConsensusMsg};
-use crate::{ConsensusMsg, Error, Input, PeerId, Role, VoteExtensionError};
+use crate::{ConsensusMsg, Error, Input, PeerId, Role, ValueAdmission, VoteExtensionError};
 
 /// Provides a way to construct the appropriate [`Resume`] value to
 /// resume execution after handling an [`Effect`].
@@ -64,10 +64,18 @@ where
     /// Resume with: [`resume::Continue`]
     ScheduleTimeout(Timeout, resume::Continue),
 
-    /// Consensus is starting a new round with the given proposer
+    /// Consensus is starting a new round with the given proposer, and a snapshot of what it
+    /// would keep at the per-round cap
     ///
     /// Resume with: [`resume::Continue`]
-    StartRound(Ctx::Height, Round, Ctx::Address, Role, resume::Continue),
+    StartRound(
+        Ctx::Height,
+        Round,
+        Ctx::Address,
+        Role,
+        ValueAdmission<Ctx>,
+        resume::Continue,
+    ),
 
     /// Publish a message to peers
     ///
@@ -178,10 +186,14 @@ where
 
     /// Sign a vote with this node's private key
     ///
+    /// The signer may decline to sign — see [`resume::SignedVote`].
+    ///
     /// Resume with: [`resume::SignedVote`]
     SignVote(Ctx::Vote, resume::SignedVote),
 
     /// Sign a proposal with this node's private key
+    ///
+    /// The signer may decline to sign — see [`resume::SignedProposal`].
     ///
     /// Resume with: [`resume::SignedProposal`]
     SignProposal(Ctx::Proposal, resume::SignedProposal),
@@ -318,8 +330,8 @@ where
     /// arrive for the first time) can enlarge this set relative to [`Effect::Decide`].
     ///
     /// In response, the application must feed
-    /// [`Input::StartHeight`][crate::input::Input::StartHeight] to advance to the next height
-    /// (or to restart the current one).
+    /// [`Input::StartHeight`][crate::input::Input::StartHeight] for the next height once it
+    /// has committed the decided value. If it cannot commit the value, it should halt.
     ///
     /// Resume with: [`resume::Continue`]
     Finalize(
@@ -352,11 +364,15 @@ where
     /// Resume execution with the validity of the signature
     SignatureValidity(bool),
 
-    /// Resume execution with the signed vote
-    SignedVote(SignedMessage<Ctx, Ctx::Vote>),
+    /// Resume execution with the signed vote, or with `None` if the signer refused to sign it.
+    ///
+    /// A refusal is a definite answer from a healthy signer: consensus should not fail.
+    SignedVote(Option<SignedMessage<Ctx, Ctx::Vote>>),
 
-    /// Resume execution with the signed proposal
-    SignedProposal(SignedMessage<Ctx, Ctx::Proposal>),
+    /// Resume execution with the signed proposal, or `None` if the signer refused to sign it.
+    ///
+    /// A refusal is a definite answer from a healthy signer: consensus should not fail.
+    SignedProposal(Option<SignedMessage<Ctx, Ctx::Proposal>>),
 
     /// Resume with an optional vote extension.
     /// See the [`Effect::ExtendVote`] effect for more information.
@@ -400,7 +416,9 @@ pub mod resume {
     pub struct SignedVote;
 
     impl<Ctx: Context> Resumable<Ctx> for SignedVote {
-        type Value = SignedMessage<Ctx, Ctx::Vote>;
+        /// `None` means the vote is not signed: the signer declined the request, or could not
+        /// answer it. Consensus abstains either way.
+        type Value = Option<SignedMessage<Ctx, Ctx::Vote>>;
 
         fn resume_with(self, value: Self::Value) -> Resume<Ctx> {
             Resume::SignedVote(value)
@@ -411,7 +429,8 @@ pub mod resume {
     pub struct SignedProposal;
 
     impl<Ctx: Context> Resumable<Ctx> for SignedProposal {
-        type Value = SignedMessage<Ctx, Ctx::Proposal>;
+        /// `None` means the proposal is not signed, as on [`SignedVote`].
+        type Value = Option<SignedMessage<Ctx, Ctx::Proposal>>;
 
         fn resume_with(self, a: Self::Value) -> Resume<Ctx> {
             Resume::SignedProposal(a)

@@ -5,11 +5,12 @@
 
 use std::time::Duration;
 
+use arc_malachitebft_discovery_test::quic_multiaddr_with_peer_id;
 use malachitebft_config::TransportProtocol;
 use malachitebft_metrics::SharedRegistry;
 use malachitebft_network::{
-    spawn, ChannelNames, Config, DiscoveryConfig, GossipSubConfig, Keypair, NetworkIdentity,
-    ProtocolNames, PubSubProtocol,
+    spawn, ChannelNames, Config, DiscoveryConfig, GossipSubConfig, Keypair, Multiaddr,
+    NetworkIdentity, ProtocolNames, PubSubProtocol,
 };
 
 fn init_logging() {
@@ -18,13 +19,14 @@ fn init_logging() {
         .try_init();
 }
 
-fn make_config(port: u16, persistent_peers: Vec<u16>, max_connections_per_ip: usize) -> Config {
+fn make_config(
+    port: u16,
+    persistent_peers: Vec<Multiaddr>,
+    max_connections_per_ip: usize,
+) -> Config {
     Config {
         listen_addr: TransportProtocol::Quic.multiaddr("127.0.0.1", port as usize),
-        persistent_peers: persistent_peers
-            .iter()
-            .map(|p| TransportProtocol::Quic.multiaddr("127.0.0.1", *p as usize))
-            .collect(),
+        persistent_peers,
         discovery: DiscoveryConfig {
             enabled: false,
             num_inbound_peers: 10,
@@ -64,6 +66,7 @@ async fn same_ip_connection_attack() {
     // Target node with low per-IP limit
     let target_config = make_config(target_port, vec![], max_connections_per_ip);
     let target_keypair = Keypair::generate_ed25519();
+    let target_peer_id = target_keypair.public().to_peer_id();
     let target_identity = NetworkIdentity::new("target".to_string(), target_keypair, None);
     let target_registry = SharedRegistry::global().with_moniker("ip-limit-target");
 
@@ -74,11 +77,13 @@ async fn same_ip_connection_attack() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Spawn peers that all connect to the target from the same IP (127.0.0.1)
+    let target_addr =
+        quic_multiaddr_with_peer_id("127.0.0.1", target_port as usize, target_peer_id);
     let mut peer_handles = Vec::new();
     for i in 0..num_peers {
         let peer_port = base_port + 1 + i;
         // Peers use default (no per-IP limit)
-        let peer_config = make_config(peer_port, vec![target_port], 100);
+        let peer_config = make_config(peer_port, vec![target_addr.clone()], 100);
         let peer_keypair = Keypair::generate_ed25519();
         let peer_identity = NetworkIdentity::new(format!("peer-{}", i), peer_keypair, None);
         let peer_registry = SharedRegistry::global().with_moniker(format!("ip-limit-peer-{}", i));

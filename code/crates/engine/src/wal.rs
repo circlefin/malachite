@@ -113,11 +113,14 @@ where
                 if height != state.height {
                     warn!(
                         wal.height = %state.height, entry.height = %height,
-                        "Ignoring append, mismatched height: {entry:?}"
+                        "Refusing append at mismatched height: {entry:?}"
                     );
 
                     reply_to
-                        .send(Ok(()))
+                        .send(Err(eyre!(
+                            "refused append at height {height}: WAL is at height {}",
+                            state.height
+                        )))
                         .map_err(|e| eyre!("Failed to send reply: {e}"))?;
                 } else {
                     self.write_log(state, entry, reply_to).await?;

@@ -13,7 +13,9 @@ pub(crate) fn broadcast_is_subscribed(
     broadcast: &broadcast::Behaviour,
     topic: &broadcast::Topic,
 ) -> bool {
-    broadcast.subscribed().any(|subscribed| subscribed == topic)
+    broadcast
+        .subscribed()
+        .any(|subscribed| subscribed == *topic)
 }
 
 /// Accept a broadcast topic only when it is a known channel *and* this node
@@ -67,9 +69,8 @@ pub fn subscribe(
     Ok(())
 }
 
-/// `libp2p-scatter` reports every `broadcast()` as success. Gossipsub refuses
-/// a frame that exceeds its configured limit. Both paths must fail here.
-/// Otherwise, `handle_ctrl_msg` logs an oversized send as published.
+/// Gossipsub checks a payload against its topic's transmit size, which also
+/// covers the signed envelope, so it accepts payloads over the payload limit.
 pub(crate) fn ensure_fits_max_size(len: usize, max_size: usize) -> Result<(), eyre::Report> {
     if len > max_size {
         return Err(eyre::eyre!(
@@ -123,6 +124,8 @@ pub(crate) fn publish_max_payload_size(
     .unwrap_or(global_max_size)
 }
 
+/// `max_size` limits a gossipsub payload. The broadcast transport applies its
+/// own configured limit.
 pub fn publish(
     swarm: &mut swarm::Swarm<Behaviour>,
     protocol: PubSubProtocol,
@@ -131,11 +134,10 @@ pub fn publish(
     data: Bytes,
     max_size: usize,
 ) -> Result<(), eyre::Report> {
-    ensure_fits_max_size(data.len(), max_size)?;
-
     match protocol {
         PubSubProtocol::GossipSub => {
             if let Some(gossipsub) = swarm.behaviour_mut().gossipsub.as_mut() {
+                ensure_fits_max_size(data.len(), max_size)?;
                 gossipsub.publish(channel.to_gossipsub_topic(channel_names), data)?;
             } else {
                 return Err(eyre::eyre!("GossipSub not enabled"));
@@ -143,7 +145,7 @@ pub fn publish(
         }
         PubSubProtocol::Broadcast => {
             if let Some(broadcast) = swarm.behaviour_mut().broadcast.as_mut() {
-                broadcast.broadcast(&channel.to_broadcast_topic(channel_names), data);
+                broadcast.broadcast(channel.to_broadcast_topic(channel_names), data)?;
             } else {
                 return Err(eyre::eyre!("Broadcast not enabled"));
             }

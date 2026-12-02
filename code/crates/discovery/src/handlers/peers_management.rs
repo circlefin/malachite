@@ -3,13 +3,14 @@ use tracing::{debug, warn};
 
 use crate::{request::RequestData, Discovery, DiscoveryClient, OutboundState};
 
+use super::selection::score::best_trusted_peer;
 use super::selection::selector::Selection;
 
 impl<C> Discovery<C>
 where
     C: DiscoveryClient,
 {
-    fn select_outbound_peers(&mut self, swarm: &mut Swarm<C>) {
+    pub(crate) fn select_outbound_peers(&mut self, swarm: &mut Swarm<C>) {
         let n = self
             .config
             .num_outbound_peers
@@ -89,14 +90,24 @@ where
 
         debug!("Repairing outbound peers");
 
-        // Upgrade any inbound peer to outbound if any is available
-        if let Some(peer_id) = self
+        // Upgrade the highest-scored trusted inbound peer to outbound if any is
+        // available. Untrusted inbound peers are left alone: promoting one would let the
+        // composition of the inbound set determine the outbound set. The outbound set is
+        // instead refilled through the configured selector below.
+        let eligible: Vec<PeerId> = self
             .inbound_peers
             .iter()
             // Safety check: make sure that the inbound peer is not already an outbound peer
-            .find(|peer_id| !self.outbound_peers.contains_key(peer_id))
+            .filter(|peer_id| !self.outbound_peers.contains_key(peer_id))
             .cloned()
-        {
+            .collect();
+        let best_inbound = best_trusted_peer(
+            eligible,
+            |peer_id| self.is_trusted_peer(peer_id),
+            |peer_id| swarm.behaviour().peer_score(peer_id),
+        );
+
+        if let Some(peer_id) = best_inbound {
             debug!("Upgrading peer {peer_id} to outbound peer");
 
             self.inbound_peers.remove(&peer_id);
@@ -111,7 +122,7 @@ where
             return;
         }
 
-        // If no inbound peers is available, then select a candidate
+        // If no trusted inbound peer is available, then select a candidate
         match self.selector.try_select_n_outbound_candidates(
             swarm,
             &self.discovered_peers,

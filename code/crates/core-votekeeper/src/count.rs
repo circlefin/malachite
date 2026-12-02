@@ -42,6 +42,18 @@ impl<Ctx: Context> VoteCount<Ctx> {
         }
     }
 
+    /// Replace a vote for `old_value` by a vote for `new_value` with the same weight.
+    /// The weight is subtracted from `old_value` and added to `new_value`.
+    pub fn replace(
+        &mut self,
+        old_value: &NilOrVal<ValueId<Ctx>>,
+        new_value: &NilOrVal<ValueId<Ctx>>,
+        weight: Weight,
+    ) {
+        self.values_weights.sub(old_value, weight);
+        self.values_weights.add(new_value.clone(), weight);
+    }
+
     /// Return the weight of votes for the given value (or nil).
     pub fn get(&self, value: &NilOrVal<ValueId<Ctx>>) -> Weight {
         self.values_weights.get(value)
@@ -79,3 +91,8 @@ impl<Ctx: Context> VoteCount<Ctx> {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::bool_assert_comparison)]
+#[path = "count_tests.rs"]
+mod tests;

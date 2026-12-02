@@ -6,9 +6,6 @@ use malachitebft_metrics::prometheus::metrics::gauge::Gauge;
 use malachitebft_metrics::Registry;
 use tracing::{debug, warn};
 
-// Make prometheus_client available for the derive macro
-use malachitebft_metrics::prometheus as prometheus_client;
-
 use crate::state::{LocalNodeInfo, PeerInfo};
 use crate::utils::Slots;
 use crate::PeerType;

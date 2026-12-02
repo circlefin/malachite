@@ -4,7 +4,7 @@ use malachitebft_core_types::{NilOrVal, VoteType};
 
 use crate::handle::decide::decide;
 use crate::handle::on_proposal;
-use crate::handle::signature::{sign_or_replay_proposal, sign_or_replay_vote};
+use crate::handle::signature::{sign_or_replay_proposal, sign_or_replay_vote, sign_vote};
 use crate::handle::vote::on_vote;
 use crate::params::HIDDEN_LOCK_ROUND;
 use crate::prelude::*;
@@ -80,11 +80,19 @@ where
 
             state.last_signed_prevote = None;
             state.last_signed_precommit = None;
+            state.pending_vote = None;
 
             perform!(co, Effect::CancelAllTimeouts(Default::default()));
             perform!(
                 co,
-                Effect::StartRound(*height, *round, proposer.clone(), role, Default::default())
+                Effect::StartRound(
+                    *height,
+                    *round,
+                    proposer.clone(),
+                    role,
+                    state.value_admission(),
+                    Default::default()
+                )
             );
 
             // Schedule rebroadcast timer
@@ -264,7 +272,30 @@ where
 
             // Only sign and publish if we're an active validator
             if state.is_active_validator() {
-                let signed_proposal = sign_or_replay_proposal(co, state, proposal.clone()).await?;
+                let (height, round) = (proposal.height(), proposal.round());
+
+                // A refusal is an answer from a healthy signer, not a failure, so it must not
+                // reach the error path.
+                // This also skips polka certificate, restreaming, and the `MissingPolkaCertificate`
+                // check.
+                let Some(signed_proposal) =
+                    sign_or_replay_proposal(co, state, proposal.clone()).await?
+                else {
+                    warn!(%height, %round, "Abstaining from our proposal at this round");
+
+                    // A re-proposal carries no propose timeout: the proposer expects to leave
+                    // `Step::Propose` when its own proposal is fed back, which we just skipped.
+                    // Nothing else arms it — a first proposal takes the other path, which
+                    // schedules its own.
+                    if proposal.pol_round().is_defined() {
+                        perform!(
+                            co,
+                            Effect::ScheduleTimeout(Timeout::propose(round), Default::default())
+                        );
+                    }
+
+                    return Ok(());
+                };
 
                 // When the proposed value is a re-proposal (i.e., it has a pol_round),
                 // publishing the polka certificate of the re-proposed value
@@ -337,9 +368,6 @@ where
             // backup to guarantee liveness.
             if let (VoteType::Precommit, NilOrVal::Val(value_id)) = (vote.vote_type(), vote.value())
             {
-                // Prune all votes and certificates for the previous rounds as we know we are not going to use them anymore.
-                state.driver.prune_votes_and_certificates(vote.round());
-
                 if state.driver.round() >= HIDDEN_LOCK_ROUND && state.is_active_validator() {
                     if let Some((signed_proposal, Validity::Valid)) = state
                         .driver
@@ -400,7 +428,41 @@ where
                 );
 
                 let extended_vote = extend_vote(co, state, vote).await?;
-                let signed_vote = sign_or_replay_vote(co, state, extended_vote).await?;
+                let (vote_type, vote_height, vote_round) = (
+                    extended_vote.vote_type(),
+                    extended_vote.height(),
+                    extended_vote.round(),
+                );
+
+                // If the log holds our vote for this step next to the abstention, do not sign it
+                // again: rebroadcast it, and drop any pending earlier step.
+                let recorded = state.replay_index.recorded_vote(&extended_vote).cloned();
+
+                // A refusal is an answer from a healthy signer, not a failure, so it must not
+                // reach the error path.
+                let Some(signed_vote) =
+                    sign_or_replay_vote(co, state, extended_vote.clone()).await?
+                else {
+                    warn!(
+                        vote_type = ?vote_type,
+                        height = %vote_height,
+                        round = %vote_round,
+                        "Abstaining from our vote at this round",
+                    );
+
+                    if let Some(recorded) = recorded {
+                        state.pending_vote = None;
+                        state.set_last_vote(recorded);
+                    } else {
+                        // When more than a third of the voting power abstains, the round cannot
+                        // end without our vote, so the rebroadcast timeout asks the signer again.
+                        state.pending_vote = Some(extended_vote);
+                    }
+
+                    return Ok(());
+                };
+
+                state.pending_vote = None;
 
                 on_vote(co, state, metrics, signed_vote.clone()).await?;
 
@@ -471,6 +533,52 @@ where
             Ok(())
         }
     }
+}
+
+/// Ask the signer again for the vote of this round that we abstained from.
+///
+/// This is the same vote, not a re-derived one: if the signer signed it before but its answer was
+/// lost, the signer produces the same message again, which is not an equivocation. The
+/// abstention stays in the write-ahead log, so a replay does not sign this vote again but
+/// rebroadcasts it.
+pub async fn retry_pending_vote<Ctx>(
+    co: &Co<Ctx>,
+    state: &mut State<Ctx>,
+    metrics: &Metrics,
+) -> Result<(), Error<Ctx>>
+where
+    Ctx: Context,
+{
+    let Some(vote) = state.pending_vote.take() else {
+        return Ok(());
+    };
+
+    info!(
+        vote_type = ?vote.vote_type(),
+        height = %vote.height(),
+        round = %vote.round(),
+        "Asking the signer again for the vote we abstained from",
+    );
+
+    let Some(signed_vote) = sign_vote(co, vote.clone()).await? else {
+        state.pending_vote = Some(vote);
+        return Ok(());
+    };
+
+    // As for a vote signed at the first attempt, in `process_driver_output`.
+    on_vote(co, state, metrics, signed_vote.clone()).await?;
+
+    perform!(
+        co,
+        Effect::PublishConsensusMsg(
+            SignedConsensusMsg::Vote(signed_vote.clone()),
+            Default::default()
+        )
+    );
+
+    state.set_last_vote(signed_vote);
+
+    Ok(())
 }
 
 async fn extend_vote<Ctx: Context>(

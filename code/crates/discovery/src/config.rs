@@ -25,9 +25,16 @@ pub enum BootstrapProtocol {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum Selector {
-    #[default]
+    /// Selects outbound candidates round-robin across the Kademlia k-buckets, completing
+    /// with random discovered peers when the buckets do not hold enough candidates.
+    /// Spreads connections over the keyspace but is agnostic to how valuable a peer is.
     Kademlia,
+    /// Selects outbound candidates uniformly at random among the discovered peers.
     Random,
+    /// Selects outbound candidates by descending peer score, preferring higher-scored
+    /// peers (e.g. validators and persistent peers when GossipSub peer scoring is enabled).
+    #[default]
+    Score,
 }
 
 #[derive(Copy, Clone, Debug)]

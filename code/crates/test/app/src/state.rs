@@ -400,35 +400,19 @@ impl State {
             ));
         };
 
-        let middleware = self.ctx.middleware();
-        debug!(%height, %round, "Middleware: {middleware:?}");
+        self.store
+            .store_decided_value(&certificate, proposal.value)
+            .await?;
 
-        // The middleware observes the bare commit certificate; extensions are
-        // not part of its API.
-        let bare_certificate = certificate.trim_vote_extensions();
-        match middleware.on_commit(&self.ctx, &bare_certificate, &proposal) {
-            // Commit was successful, move to next height
-            Ok(()) => {
-                self.store
-                    .store_decided_value(&certificate, proposal.value)
-                    .await?;
+        // Prune the store, keep the last HISTORY_LENGTH decided values, remove all undecided proposals for the decided height
+        let retain_height = Height::new(height.as_u64().saturating_sub(HISTORY_LENGTH));
+        self.store.prune(height, retain_height).await?;
 
-                // Prune the store, keep the last HISTORY_LENGTH decided values, remove all undecided proposals for the decided height
-                let retain_height = Height::new(height.as_u64().saturating_sub(HISTORY_LENGTH));
-                self.store.prune(height, retain_height).await?;
+        // Move to next height
+        self.current_height = self.current_height.increment();
+        self.current_round = Round::Nil;
 
-                // Move to next height
-                self.current_height = self.current_height.increment();
-                self.current_round = Round::Nil;
-
-                Ok(())
-            }
-            // Commit failed, reset height
-            Err(e) => {
-                error!("Middleware commit failed: {e}");
-                Err(eyre!("Resetting at height {height}"))
-            }
-        }
+        Ok(())
     }
 
     pub async fn store_synced_value(

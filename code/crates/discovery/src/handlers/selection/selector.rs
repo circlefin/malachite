@@ -8,6 +8,7 @@ use crate::{Discovery, DiscoveryClient};
 
 use super::kademlia::KademliaSelector;
 use super::random::RandomSelector;
+use super::score::ScoreSelector;
 
 impl<C> Discovery<C>
 where
@@ -37,6 +38,11 @@ where
             config::Selector::Random => {
                 info!("Using Random selector");
                 Box::new(RandomSelector::new())
+            }
+
+            config::Selector::Score => {
+                info!("Using Score selector");
+                Box::new(ScoreSelector::new())
             }
         }
     }

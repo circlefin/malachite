@@ -1,7 +1,8 @@
-//! Real-swarm test that a second `subscribe` on the same topic is delivered.
+//! Real-swarm test that `announce` delivers a subscription again to a peer
+//! that is already connected.
 //!
-//! Scatter only announces on first connection. The network task re-calls
-//! `subscribe` when another connection to that peer opens, and when one
+//! Scatter only announces on first connection. The network task calls
+//! `announce` when another connection to that peer opens, and when one
 //! connection closes while another remains; this locks the crate contract
 //! that call relies on.
 
@@ -42,7 +43,7 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn second_subscribe_is_delivered_to_an_already_connected_peer() {
+async fn announce_is_delivered_to_an_already_connected_peer() {
     let names = ChannelNames::default();
     let topic = Channel::Sync.to_broadcast_topic(&names);
 
@@ -51,6 +52,7 @@ async fn second_subscribe_is_delivered_to_an_already_connected_peer() {
     announcer.behaviour_mut().subscribe(topic);
 
     let mut listener = build_swarm();
+    let listener_id = *listener.local_peer_id();
     listener
         .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
         .unwrap();
@@ -74,7 +76,7 @@ async fn second_subscribe_is_delivered_to_an_already_connected_peer() {
     .await;
     assert!(first.is_ok(), "first subscribe was not delivered");
 
-    announcer.behaviour_mut().subscribe(topic);
+    assert!(announcer.behaviour_mut().announce(&listener_id, topic));
 
     let second = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -93,6 +95,6 @@ async fn second_subscribe_is_delivered_to_an_already_connected_peer() {
     .await;
     assert!(
         second.is_ok(),
-        "re-subscribe on a live connection was not delivered"
+        "announce on a live connection was not delivered"
     );
 }

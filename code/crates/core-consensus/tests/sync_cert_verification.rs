@@ -72,7 +72,9 @@ fn build_commit_certificate_with_extensions(
         .zip(signers.iter())
         .map(|(v, signer)| {
             let vote = ctx.new_precommit(height, round, NilOrVal::Val(value_id), v.address);
-            let signed = block_on(signer.sign_vote(vote)).unwrap();
+            let signed = block_on(signer.sign_vote(vote))
+                .unwrap()
+                .expect("test signer never refuses");
             let extension = include_extensions.then(|| {
                 let scope = VoteExtensionScope::new(height, round, value_id, v.address);
                 block_on(signer.sign_vote_extension(scope, Bytes::from_static(b"sync-ext")))
@@ -203,7 +205,7 @@ fn sync_decision_path_verifies_commit_certificate_once() {
 
     // Step 1: Start height
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, VoteExtensionPolicy::Required),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)
@@ -309,7 +311,7 @@ fn sync_value_response_rejects_missing_extensions_when_policy_is_required() {
     };
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, VoteExtensionPolicy::Required),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)
@@ -397,7 +399,7 @@ fn sync_value_response_rejects_present_extensions_when_policy_is_disabled() {
     };
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, VoteExtensionPolicy::Disabled),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Disabled),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)
@@ -482,7 +484,7 @@ fn sync_value_response_skips_cert_verified_sync_value_when_already_decided() {
     };
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, VoteExtensionPolicy::Required),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)
@@ -575,7 +577,7 @@ fn sync_value_response_emits_cert_verified_sync_value_when_not_decided() {
     };
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, VoteExtensionPolicy::Required),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)
@@ -644,7 +646,7 @@ fn sync_value_response_delegates_extension_checks_to_the_certificate_effect() {
     };
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, VoteExtensionPolicy::Required),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)
@@ -737,7 +739,7 @@ fn sync_value_response_rejects_when_application_rejects_an_extension() {
     };
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, VoteExtensionPolicy::Required),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Required),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)
@@ -814,7 +816,7 @@ fn sync_value_response_skips_application_check_when_disabled_and_bare() {
     };
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, VoteExtensionPolicy::Disabled),
+        input: Input::StartHeight(height, vs, None, VoteExtensionPolicy::Disabled),
         state: &mut state,
         metrics: &metrics,
         with: effect => handle_effect(effect)

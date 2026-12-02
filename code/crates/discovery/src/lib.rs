@@ -80,6 +80,9 @@ where
     selector: Box<dyn Selector<C>>,
 
     bootstrap_nodes: Vec<(Option<PeerId>, Vec<Multiaddr>)>,
+    /// Peers whose membership in the validator set has been established by the
+    /// proof-of-validator protocol.
+    verified_validators: HashSet<PeerId>,
     discovered_peers: HashMap<PeerId, identify::Info>,
     /// Signed peer records received from peers (cryptographically verified)
     signed_peer_records: HashMap<PeerId, SignedEnvelope>,
@@ -156,6 +159,7 @@ where
                 .into_iter()
                 .map(|addr| (util::peer_id_from_multiaddr(&addr), vec![addr]))
                 .collect(),
+            verified_validators: HashSet::new(),
             discovered_peers: HashMap::new(),
             signed_peer_records: HashMap::new(),
             active_connections: HashMap::new(),
@@ -184,14 +188,45 @@ where
         self.inbound_peers.contains(peer_id)
     }
 
+    /// Check if a peer is trusted, i.e. its identity is known ahead of the connection
+    /// rather than asserted by it.
+    ///
+    /// A peer qualifies when it is either pinned in the configured persistent peers by
+    /// peer id, or verified as a validator by the proof-of-validator protocol. Both are
+    /// authenticated against the peer id established during the handshake, so membership
+    /// cannot be acquired by connecting.
+    ///
+    /// Peer scores are deliberately not consulted: a score ranks peers once they are
+    /// trusted, it does not establish trust.
+    pub fn is_trusted_peer(&self, peer_id: &PeerId) -> bool {
+        self.is_pinned_persistent_peer(peer_id) || self.verified_validators.contains(peer_id)
+    }
+
     /// Check if a peer id is pinned by the `/p2p/` component of a configured persistent
     /// peer address.
+    ///
+    /// Read from the configured addresses rather than from the peer id slot of
+    /// [`Self::bootstrap_nodes`], which is also filled in at runtime by matching
+    /// addresses. A peer stays pinned as long as any one of its configured addresses
+    /// remains.
     fn is_pinned_persistent_peer(&self, peer_id: &PeerId) -> bool {
         self.bootstrap_nodes.iter().any(|(_, addrs)| {
             addrs
                 .iter()
                 .any(|addr| util::peer_id_from_multiaddr(addr) == Some(*peer_id))
         })
+    }
+
+    /// Record that the proof-of-validator protocol verified this peer as a member of
+    /// the validator set.
+    pub fn mark_verified_validator(&mut self, peer_id: PeerId) {
+        self.verified_validators.insert(peer_id);
+    }
+
+    /// Drop a peer previously recorded as a verified validator, for instance after it
+    /// left the validator set.
+    pub fn clear_verified_validator(&mut self, peer_id: &PeerId) {
+        self.verified_validators.remove(peer_id);
     }
 
     /// Check if a peer is a persistent peer (in the bootstrap_nodes list)
@@ -205,8 +240,9 @@ where
     /// Whether this peer is allowed under `persistent_peers_only`.
     ///
     /// When the mode is off, every peer is allowed; when on, only peers on the
-    /// persistent list. Shared by identify, connect-request, and dial gating.
-    pub(crate) fn allows_peer_under_policy(&self, peer_id: &PeerId) -> bool {
+    /// persistent list. Shared by connection admission, identify, connect-request,
+    /// and dial gating, and by the network layer's inbound-message gate.
+    pub fn allows_peer_under_policy(&self, peer_id: &PeerId) -> bool {
         !self.config.persistent_peers_only || self.is_persistent_peer(peer_id)
     }
 
@@ -270,31 +306,29 @@ where
         network_event: behaviour::NetworkEvent,
     ) {
         match network_event {
-            behaviour::NetworkEvent::Kademlia(kad::Event::OutboundQueryProgressed {
-                result,
-                step,
-                ..
-            }) => match result {
-                kad::QueryResult::Bootstrap(Ok(_))
-                    if step.last && self.state == State::Bootstrapping =>
-                {
-                    debug!("Discovery bootstrap successful");
+            behaviour::NetworkEvent::Kademlia(event) => {
+                if let kad::Event::OutboundQueryProgressed { result, step, .. } = *event {
+                    match result {
+                        kad::QueryResult::Bootstrap(Ok(_))
+                            if step.last && self.state == State::Bootstrapping =>
+                        {
+                            debug!("Discovery bootstrap successful");
 
-                    self.handle_successful_bootstrap(swarm);
-                }
+                            self.handle_successful_bootstrap(swarm);
+                        }
 
-                kad::QueryResult::Bootstrap(Err(error)) => {
-                    error!("Discovery bootstrap failed: {error}");
+                        kad::QueryResult::Bootstrap(Err(error)) => {
+                            error!("Discovery bootstrap failed: {error}");
 
-                    if self.state == State::Bootstrapping {
-                        self.handle_failed_bootstrap();
+                            if self.state == State::Bootstrapping {
+                                self.handle_failed_bootstrap();
+                            }
+                        }
+
+                        _ => {}
                     }
                 }
-
-                _ => {}
-            },
-
-            behaviour::NetworkEvent::Kademlia(_) => {}
+            }
 
             behaviour::NetworkEvent::RequestResponse(event) => {
                 match event {
@@ -551,12 +585,6 @@ mod tests {
         Discovery::new(Config::new(false), bootstrap_nodes, &mut registry)
     }
 
-    fn addr_with_peer_id(peer_id: &PeerId) -> Multiaddr {
-        format!("/ip4/10.0.0.1/tcp/26656/p2p/{peer_id}")
-            .parse()
-            .expect("valid multiaddr")
-    }
-
     /// A selector that always returns the same peers, whatever was discovered.
     #[derive(Debug)]
     struct FixedSelector(Vec<PeerId>);
@@ -603,6 +631,43 @@ mod tests {
             observed_addr: Multiaddr::empty(),
             signed_peer_record: None,
         }
+    }
+
+    #[tokio::test]
+    async fn incomplete_initial_discovery_lets_the_selector_fill_outbound_slots() {
+        // A peer connecting once initial discovery has finished short of its target must
+        // not take an outbound slot merely by connecting: the configured selector picks
+        // the occupants out of everything discovered so far.
+        let mut config = Config::new(true);
+        config.set_bootstrap_protocol(config::BootstrapProtocol::Full);
+        config.set_peers_bounds(1, 1);
+
+        let mut registry = Registry::default();
+        let mut discovery: Discovery<dummy::Behaviour> =
+            Discovery::new(config, vec![], &mut registry);
+        assert_eq!(discovery.state, State::Idle);
+
+        let chosen = PeerId::random();
+        discovery.set_test_selector(Box::new(FixedSelector(vec![chosen])));
+
+        let mut swarm = build_swarm();
+        let connecting = PeerId::random();
+
+        discovery.handle_new_peer(
+            &mut swarm,
+            ConnectionId::new_unchecked(1),
+            connecting,
+            identify_info(),
+        );
+
+        assert!(
+            discovery.is_outbound_peer(&chosen),
+            "the peer the selector picked should be outbound"
+        );
+        assert!(
+            !discovery.is_outbound_peer(&connecting),
+            "the connecting peer should not take an outbound slot by arriving"
+        );
     }
 
     #[test]
@@ -694,7 +759,6 @@ mod tests {
         // start a discovery extension rather than silently leaving the outbound set short.
         let mut config = Config::new(true);
         config.set_bootstrap_protocol(config::BootstrapProtocol::Full);
-        config.set_selector(config::Selector::Random);
         config.set_peers_bounds(1, 1);
 
         let mut registry = Registry::default();
@@ -731,7 +795,6 @@ mod tests {
         // are still cleaning up.
         let mut config = Config::new(true);
         config.set_bootstrap_protocol(config::BootstrapProtocol::Full);
-        config.set_selector(config::Selector::Random);
         config.set_peers_bounds(1, 1);
 
         let mut registry = Registry::default();
@@ -796,8 +859,6 @@ mod tests {
         let mut config = Config::new(true);
         config.set_persistent_peers_only(true);
         config.set_bootstrap_protocol(config::BootstrapProtocol::Full);
-        // The default `Kademlia` selector rejects the `Full` bootstrap protocol.
-        config.set_selector(config::Selector::Random);
         config.set_peers_bounds(1, 1);
 
         let mut registry = Registry::default();
@@ -828,6 +889,50 @@ mod tests {
         );
     }
 
+    fn addr_with_peer_id(peer_id: &PeerId) -> Multiaddr {
+        format!("/ip4/10.0.0.1/tcp/26656/p2p/{peer_id}")
+            .parse()
+            .expect("valid multiaddr")
+    }
+
+    #[test]
+    fn peer_pinned_by_peer_id_in_persistent_peers_is_trusted() {
+        let peer_id = PeerId::random();
+
+        let discovery = discovery(vec![addr_with_peer_id(&peer_id)]);
+
+        assert!(discovery.is_trusted_peer(&peer_id));
+    }
+
+    #[test]
+    fn persistent_peer_without_a_pinned_peer_id_is_not_trusted() {
+        let peer_id = PeerId::random();
+        let addr: Multiaddr = "/ip4/10.0.0.1/tcp/26656".parse().expect("valid multiaddr");
+
+        let discovery = discovery(vec![addr]);
+
+        assert!(!discovery.is_trusted_peer(&peer_id));
+    }
+
+    #[test]
+    fn unknown_peer_is_not_trusted() {
+        let discovery = discovery(vec![]);
+
+        assert!(!discovery.is_trusted_peer(&PeerId::random()));
+    }
+
+    #[test]
+    fn verified_validator_is_trusted_until_cleared() {
+        let peer_id = PeerId::random();
+        let mut discovery = discovery(vec![]);
+
+        discovery.mark_verified_validator(peer_id);
+        assert!(discovery.is_trusted_peer(&peer_id));
+
+        discovery.clear_verified_validator(&peer_id);
+        assert!(!discovery.is_trusted_peer(&peer_id));
+    }
+
     #[test]
     fn peer_only_entry_stays_persistent_after_disconnect_clears_the_runtime_slot() {
         let peer_id = PeerId::random();
@@ -846,6 +951,33 @@ mod tests {
             discovery.is_persistent_peer(&peer_id),
             "a /p2p/<peer_id> persistent entry must still admit the peer after its last disconnect"
         );
+    }
+
+    #[test]
+    fn peer_stays_pinned_while_one_of_its_addresses_remains() {
+        let peer_id = PeerId::random();
+        let dialable = addr_with_peer_id(&peer_id);
+        let peer_only: Multiaddr = format!("/p2p/{peer_id}").parse().expect("valid multiaddr");
+
+        let mut discovery = discovery(vec![dialable.clone(), peer_only]);
+        assert!(discovery.is_trusted_peer(&peer_id));
+
+        discovery.remove_bootstrap_node(&dialable);
+
+        assert!(discovery.is_trusted_peer(&peer_id));
+    }
+
+    #[test]
+    fn bootstrap_node_added_at_runtime_pins_its_peer_id() {
+        let peer_id = PeerId::random();
+        let addr = addr_with_peer_id(&peer_id);
+        let mut discovery = discovery(vec![]);
+
+        discovery.add_bootstrap_node(addr.clone());
+        assert!(discovery.is_trusted_peer(&peer_id));
+
+        discovery.remove_bootstrap_node(&addr);
+        assert!(!discovery.is_trusted_peer(&peer_id));
     }
 
     #[test]

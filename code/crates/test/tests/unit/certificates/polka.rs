@@ -113,6 +113,7 @@ fn invalid_polka_certificate_signed_voting_power_overflow() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -287,6 +288,7 @@ fn polka_certificate_signature_replay_across_heights() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -336,6 +338,7 @@ fn polka_certificate_signature_replay_across_rounds() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -384,6 +387,7 @@ fn polka_certificate_signature_replay_across_values() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -434,6 +438,7 @@ fn polka_certificate_cross_type_replay_from_precommit() {
                 validators[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 
@@ -481,6 +486,7 @@ fn polka_certificate_validator_set_mismatch() {
                 validators_a[i].address,
             )))
             .unwrap()
+            .expect("test signer never refuses")
         })
         .collect();
 

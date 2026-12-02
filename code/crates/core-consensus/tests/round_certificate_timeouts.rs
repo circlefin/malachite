@@ -122,7 +122,6 @@ fn started_state_with_policy(
         Input::StartHeight(
             Height::new(1),
             ValidatorSet::new(validators.clone()),
-            false,
             None,
             vote_extension_policy,
         ),

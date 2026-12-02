@@ -11,9 +11,9 @@ use malachitebft_core_types::{Context, Height};
 use crate::co::Co;
 use crate::scoring::SyncResult;
 use crate::{
-    perform, Effect, Error, HeightStartType, InboundFailureReason, InboundRequestId, Metrics,
-    OutboundFailureReason, OutboundRequestId, PeerId, PendingRequestEntry, RawDecidedValue,
-    Request, Resume, State, Status, ValueRequest, ValueResponse,
+    perform, Effect, Error, InboundFailureReason, InboundRequestId, Metrics, OutboundFailureReason,
+    OutboundRequestId, PeerId, PendingRequestEntry, RawDecidedValue, Request, Resume, State,
+    Status, ValueRequest, ValueResponse,
 };
 
 #[derive_where(Debug)]
@@ -29,8 +29,7 @@ pub enum Input<Ctx: Context> {
     Status(Status<Ctx>),
 
     /// Consensus just started a new height.
-    /// The boolean indicates whether this was a restart or a new start.
-    StartedHeight(Ctx::Height, HeightStartType),
+    StartedHeight(Ctx::Height),
 
     /// Consensus just decided on a new value
     Decided(Ctx::Height),
@@ -98,9 +97,7 @@ where
 
         Input::Status(status) => on_status(co, state, metrics, status).await,
 
-        Input::StartedHeight(height, restart) => {
-            on_started_height(co, state, metrics, height, restart).await
-        }
+        Input::StartedHeight(height) => on_started_height(co, state, metrics, height).await,
 
         Input::Decided(height) => on_decided(co, state, metrics, height).await,
 
@@ -324,12 +321,11 @@ pub async fn on_started_height<Ctx>(
     state: &mut State<Ctx>,
     metrics: &Metrics,
     height: Ctx::Height,
-    start_type: HeightStartType,
 ) -> Result<(), Error<Ctx>>
 where
     Ctx: Context,
 {
-    debug!(%height, is_restart = %start_type.is_restart(), "Consensus started new height");
+    debug!(%height, "Consensus started new height");
 
     state.started = true;
     state.consensus_height = height;
@@ -349,18 +345,11 @@ where
         );
     }
 
-    if start_type.is_restart() {
-        // Consensus is retrying the height, so we should sync starting from it.
-        // Clear pending requests and cancel still-inflight engine timers.
-        cancel_value_requests(&co, metrics, state.clear_pending_requests()).await?;
-        set_sync_height(state, height);
-    } else {
-        // Garbage collect fully-validated requests and cancel still-inflight
-        // engine timers for any dropped entries.
-        cancel_value_requests(&co, metrics, state.prune_pending_requests()).await?;
-        // If consensus is voting on a height that is currently being synced from a peer, do not update the sync height.
-        set_sync_height(state, max(state.sync_height, height));
-    }
+    // Garbage collect fully-validated requests and cancel still-inflight
+    // engine timers for any dropped entries.
+    cancel_value_requests(&co, metrics, state.prune_pending_requests()).await?;
+    // If consensus is voting on a height that is currently being synced from a peer, do not update the sync height.
+    set_sync_height(state, max(state.sync_height, height));
 
     // Trigger potential requests if possible.
     request_values(co, state, metrics).await?;
@@ -1980,12 +1969,7 @@ mod tests {
         }
 
         // on_started_height(115) must not place sync_height inside [111..=120].
-        drive_input(
-            &mut state,
-            &metrics,
-            Input::StartedHeight(Height::new(115), HeightStartType::Start),
-        )
-        .unwrap();
+        drive_input(&mut state, &metrics, Input::StartedHeight(Height::new(115))).unwrap();
 
         for entry in state.pending_requests.values() {
             let range = &entry.range;
@@ -1997,35 +1981,6 @@ mod tests {
                 range.end().as_u64(),
             );
         }
-    }
-
-    #[test]
-    fn test_on_started_height_restart_clears_pending_and_resets() {
-        let mut state = make_test_state();
-        state.started = true;
-        let metrics = crate::Metrics::new(std::time::Duration::from_secs(10));
-
-        state.tip_height = Height::new(9);
-        state.sync_height = Height::new(15);
-        state.pending_requests.insert(
-            OutboundRequestId::new("req1"),
-            PendingRequestEntry {
-                range: Height::new(10)..=Height::new(14),
-                peer: PeerId::random(),
-                excluded_peers: BTreeSet::new(),
-                inflight: true,
-            },
-        );
-
-        drive_input(
-            &mut state,
-            &metrics,
-            Input::StartedHeight(Height::new(10), HeightStartType::Restart),
-        )
-        .unwrap();
-
-        assert_eq!(state.sync_height, Height::new(10));
-        assert!(state.pending_requests.is_empty());
     }
 
     // -- re_request_values_from_any_peer_except: sync_height invariants --
@@ -2179,12 +2134,8 @@ mod tests {
 
         assert_eq!(state.tip_height, Height::new(0));
 
-        let effects = drive_input(
-            &mut state,
-            &metrics,
-            Input::StartedHeight(Height::new(10), HeightStartType::Start),
-        )
-        .unwrap();
+        let effects =
+            drive_input(&mut state, &metrics, Input::StartedHeight(Height::new(10))).unwrap();
 
         assert_eq!(state.tip_height, Height::new(9));
         assert!(
@@ -2200,12 +2151,8 @@ mod tests {
         let mut state = make_test_state();
         let metrics = crate::Metrics::new(std::time::Duration::from_secs(10));
 
-        let effects = drive_input(
-            &mut state,
-            &metrics,
-            Input::StartedHeight(Height::new(1), HeightStartType::Start),
-        )
-        .unwrap();
+        let effects =
+            drive_input(&mut state, &metrics, Input::StartedHeight(Height::new(1))).unwrap();
 
         assert_eq!(state.tip_height, Height::new(0));
         assert!(
@@ -2222,12 +2169,8 @@ mod tests {
         state.tip_height = Height::new(9);
         let metrics = crate::Metrics::new(std::time::Duration::from_secs(10));
 
-        let effects = drive_input(
-            &mut state,
-            &metrics,
-            Input::StartedHeight(Height::new(11), HeightStartType::Start),
-        )
-        .unwrap();
+        let effects =
+            drive_input(&mut state, &metrics, Input::StartedHeight(Height::new(11))).unwrap();
 
         assert_eq!(state.tip_height, Height::new(10));
         assert!(
@@ -4138,7 +4081,7 @@ mod tests {
         drive_input_numbering_requests(
             &mut state,
             &metrics,
-            Input::StartedHeight(Height::new(1), HeightStartType::Start),
+            Input::StartedHeight(Height::new(1)),
             &mut next_id,
         );
         assert_eq!(state.tip_height, Height::new(0));
@@ -4247,7 +4190,7 @@ mod tests {
         drive_input_numbering_requests(
             &mut state,
             &metrics,
-            Input::StartedHeight(Height::new(1), HeightStartType::Start),
+            Input::StartedHeight(Height::new(1)),
             &mut next_id,
         );
 
@@ -4321,7 +4264,7 @@ mod tests {
         drive_input_numbering_requests(
             &mut state,
             &metrics,
-            Input::StartedHeight(Height::new(1), HeightStartType::Start),
+            Input::StartedHeight(Height::new(1)),
             &mut next_id,
         );
 
@@ -4408,7 +4351,7 @@ mod tests {
             drive_input_numbering_requests(
                 &mut state,
                 &metrics,
-                Input::StartedHeight(Height::new(height), HeightStartType::Start),
+                Input::StartedHeight(Height::new(height)),
                 &mut next_id,
             );
             drive_input_numbering_requests(
@@ -4421,7 +4364,7 @@ mod tests {
         drive_input_numbering_requests(
             &mut state,
             &metrics,
-            Input::StartedHeight(Height::new(3), HeightStartType::Start),
+            Input::StartedHeight(Height::new(3)),
             &mut next_id,
         );
         assert_eq!(state.tip_height, Height::new(2));
@@ -4506,7 +4449,7 @@ mod tests {
         drive_input_numbering_requests(
             &mut state,
             &metrics,
-            Input::StartedHeight(Height::new(1), HeightStartType::Start),
+            Input::StartedHeight(Height::new(1)),
             &mut next_id,
         );
         drive_input_numbering_requests(
@@ -4595,12 +4538,7 @@ mod tests {
             );
         }
 
-        drive_input(
-            &mut state,
-            &metrics,
-            Input::StartedHeight(Height::new(2), HeightStartType::Start),
-        )
-        .unwrap();
+        drive_input(&mut state, &metrics, Input::StartedHeight(Height::new(2))).unwrap();
 
         drive_input(
             &mut state,

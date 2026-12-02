@@ -72,6 +72,19 @@ impl<Ctx: Context> CommitCertificate<Ctx> {
             commit_signatures,
         }
     }
+
+    /// Reconstruct the signed precommits this certificate is composed of.
+    pub fn votes<'a>(&'a self, ctx: &'a Ctx) -> impl Iterator<Item = SignedVote<Ctx>> + 'a {
+        self.commit_signatures.iter().map(move |commit_signature| {
+            let vote = ctx.new_precommit(
+                self.height,
+                self.round,
+                NilOrVal::Val(self.value_id.clone()),
+                commit_signature.address.clone(),
+            );
+            SignedVote::new(vote, commit_signature.signature.clone())
+        })
+    }
 }
 
 /// A commit signature bundled with the (optional) vote extension that was attached
@@ -606,3 +619,7 @@ impl<Ctx: Context> ValueResponse<Ctx> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "certificate_tests.rs"]
+mod certificate_tests;

@@ -1,8 +1,11 @@
 use bytes::Bytes;
-use malachitebft_core_types::{NilOrVal, Round, SignedExtension, SignedVote, Vote as _, VoteType};
+use malachitebft_core_types::{
+    ExtendedCommitCertificate, NilOrVal, Round, SignedExtension, SignedVote, Vote as _, VoteType,
+};
 
 use arc_malachitebft_core_votekeeper::evidence::MAX_EVIDENCE_PER_VALIDATOR;
 use arc_malachitebft_core_votekeeper::keeper::{Output, VoteKeeper};
+use arc_malachitebft_core_votekeeper::Threshold;
 
 use malachitebft_test::{
     Address, Height, PrivateKey, Signature, TestContext, Validator, ValidatorSet, ValueId, Vote,
@@ -366,6 +369,60 @@ fn equivocation() {
 }
 
 #[test]
+fn certificate_vote_supersedes_conflicting_stored_vote() {
+    let ([addr1, ..], mut keeper) = setup([1, 1, 1]);
+
+    let height = Height::new(1);
+    let round = Round::new(0);
+
+    let id_a = ValueId::new(1);
+    let id_b = ValueId::new(2);
+    let val_a = NilOrVal::Val(id_a);
+    let val_b = NilOrVal::Val(id_b);
+
+    // A network precommit for A is stored as the effective vote and tallied.
+    let network_vote = new_signed_precommit(height, round, val_a, addr1);
+    assert_eq!(keeper.apply_vote(network_vote, round), None);
+
+    {
+        let per_round = keeper.per_round(round).expect("per-round entry exists");
+        assert_eq!(
+            per_round
+                .get_vote(VoteType::Precommit, &addr1)
+                .expect("precommit stored")
+                .value(),
+            &val_a
+        );
+        assert_eq!(per_round.votes().get_weight(VoteType::Precommit, &val_a), 1);
+        assert_eq!(per_round.votes().get_weight(VoteType::Precommit, &val_b), 0);
+    }
+
+    // A certified precommit for B from the same validator supersedes it: the
+    // effective vote becomes B, the tallied weight moves from A to B, and the
+    // equivocation is recorded.
+    let cert_vote = new_signed_precommit(height, round, val_b, addr1);
+    keeper.apply_vote_from_certificate(cert_vote, round);
+
+    {
+        let per_round = keeper.per_round(round).expect("per-round entry exists");
+        assert_eq!(
+            per_round
+                .get_vote(VoteType::Precommit, &addr1)
+                .expect("precommit stored")
+                .value(),
+            &val_b
+        );
+        assert_eq!(per_round.votes().get_weight(VoteType::Precommit, &val_a), 0);
+        assert_eq!(per_round.votes().get_weight(VoteType::Precommit, &val_b), 1);
+    }
+
+    assert_eq!(
+        keeper.evidence().get(&addr1).map(|entries| entries.len()),
+        Some(1)
+    );
+}
+
+#[test]
 fn precommit_with_extension_replaces_stored_precommit_without_extension() {
     let ([addr1, _], mut keeper) = setup([1, 1]);
 
@@ -531,6 +588,169 @@ fn precommit_without_extension_does_not_clear_stored_extension() {
 }
 
 #[test]
+fn polka_value_threshold_builds_polka_certificate() {
+    let ([addr1, addr2, addr3, addr4], mut keeper) = setup([1, 1, 1, 1]);
+
+    let id = ValueId::new(1);
+    let val = NilOrVal::Val(id);
+    let height = Height::new(1);
+    let round = Round::new(0);
+
+    // No certificate before a quorum of prevotes for the value is reached.
+    keeper.apply_vote(new_signed_prevote(height, round, val, addr1), round);
+    keeper.apply_vote(new_signed_prevote(height, round, val, addr2), round);
+    assert!(keeper.polka_certificate(round, &id).is_none());
+
+    // A nil prevote yields a PolkaAny but no Polka certificate
+    keeper.apply_vote(
+        new_signed_prevote(height, round, NilOrVal::Nil, addr3),
+        round,
+    );
+    assert!(keeper.polka_certificate(round, &id).is_none());
+
+    // The third prevote for the value reaches the quorum and builds the certificate.
+    let msg = keeper.apply_vote(new_signed_prevote(height, round, val, addr4), round);
+    assert_eq!(msg, Some(Output::PolkaValue(id)));
+
+    let certificate = keeper
+        .polka_certificate(round, &id)
+        .expect("polka certificate built once the quorum is reached");
+    assert_eq!(certificate.height, height);
+    assert_eq!(certificate.round, round);
+    assert_eq!(certificate.value_id, id);
+    // Only the prevotes for the value are included, not the nil prevote.
+    assert_eq!(certificate.polka_signatures.len(), 3);
+
+    // A different value has no certificate.
+    assert!(keeper.polka_certificate(round, &ValueId::new(2)).is_none());
+}
+
+#[test]
+fn stored_commit_certificate_is_retrievable() {
+    let ([addr1, addr2, addr3, addr4], mut keeper) = setup([1, 1, 1, 1]);
+
+    let id = ValueId::new(1);
+    let val = NilOrVal::Val(id);
+    let height = Height::new(1);
+    let round = Round::new(0);
+
+    // Reaching the precommit quorum from local votes does not, on its own,
+    // build a commit certificate: a commit certificate stands for an external
+    // supermajority output (e.g. carried by the sync protocol).
+    for addr in [addr1, addr2, addr3, addr4] {
+        keeper.apply_vote(new_signed_precommit(height, round, val, addr), round);
+    }
+    assert!(keeper.commit_certificate(round, &id).is_none());
+
+    // A commit certificate received from outside is recorded and retrievable.
+    let votes: Vec<SignedVote<TestContext>> = [addr1, addr2, addr3]
+        .into_iter()
+        .map(|addr| new_signed_precommit(height, round, val, addr))
+        .collect();
+    let certificate = ExtendedCommitCertificate::from_votes(height, round, id, votes);
+    keeper.store_commit_certificate(certificate.clone());
+
+    assert_eq!(keeper.commit_certificate(round, &id), Some(&certificate));
+    assert_eq!(
+        keeper.commit_certificate_for_round(round),
+        Some(&certificate)
+    );
+    assert!(keeper.commit_certificate(round, &ValueId::new(2)).is_none());
+}
+
+#[test]
+fn polka_certificate_built_when_skip_round_suppresses_polka_value() {
+    let ([addr1, addr2, addr3, _addr4], mut keeper) = setup([1, 1, 1, 1]);
+
+    let id = ValueId::new(1);
+    let val = NilOrVal::Val(id);
+    let height = Height::new(1);
+    let current_round = Round::new(0);
+    let future_round = Round::new(1);
+
+    // Prevotes for a future round: the first two reach the skip-round honest
+    // quorum and emit SkipRound, before a value quorum exists.
+    keeper.apply_vote(
+        new_signed_prevote(height, future_round, val, addr1),
+        current_round,
+    );
+    let msg = keeper.apply_vote(
+        new_signed_prevote(height, future_round, val, addr2),
+        current_round,
+    );
+    assert_eq!(msg, Some(Output::SkipRound(future_round)));
+    assert!(keeper.polka_certificate(future_round, &id).is_none());
+
+    // The third prevote reaches the value quorum. For a future round the value
+    // threshold still maps to SkipRound (which takes priority), and that output
+    // was already emitted, so the emitted-outputs dedup yields no new output —
+    // but the polka certificate is still built from the raw threshold.
+    let msg = keeper.apply_vote(
+        new_signed_prevote(height, future_round, val, addr3),
+        current_round,
+    );
+    assert_eq!(msg, None);
+
+    let certificate = keeper
+        .polka_certificate(future_round, &id)
+        .expect("polka certificate built once the value quorum is reached");
+    assert_eq!(certificate.round, future_round);
+    assert_eq!(certificate.value_id, id);
+    assert_eq!(certificate.polka_signatures.len(), 3);
+}
+
+// A stored polka certificate for `(round, value)` always implies that
+// `is_threshold_met(round, Prevote, Value(value))` holds — the certificate is
+// built from the same threshold. This is the invariant that lets callers drop
+// the "stored certificate OR threshold met" double-check and query the vote
+// keeper alone.
+#[test]
+fn polka_certificate_implies_prevote_value_threshold() {
+    let ([addr1, addr2, addr3, _addr4], mut keeper) = setup([1, 1, 1, 1]);
+
+    let id = ValueId::new(1);
+    let val = NilOrVal::Val(id);
+    let height = Height::new(1);
+    let round = Round::new(0);
+
+    let threshold_met = |keeper: &VoteKeeper<TestContext>| {
+        keeper.is_threshold_met(&round, VoteType::Prevote, Threshold::Value(id))
+    };
+
+    // Below quorum: neither the certificate nor the threshold.
+    keeper.apply_vote(new_signed_prevote(height, round, val, addr1), round);
+    keeper.apply_vote(new_signed_prevote(height, round, val, addr2), round);
+    assert!(keeper.polka_certificate(round, &id).is_none());
+    assert!(!threshold_met(&keeper));
+
+    // Reaching the quorum builds the certificate, and the threshold is met at
+    // the same time — the certificate cannot exist without the threshold.
+    keeper.apply_vote(new_signed_prevote(height, round, val, addr3), round);
+    assert!(keeper.polka_certificate(round, &id).is_some());
+    assert!(threshold_met(&keeper));
+}
+
+// Applying the votes of a received polka certificate (as the driver does when
+// one arrives) leaves both the stored certificate and the threshold in place,
+// so the driver no longer needs to consult a separately stored certificate.
+#[test]
+fn applied_polka_certificate_votes_meet_threshold() {
+    let ([addr1, addr2, addr3, _addr4], mut keeper) = setup([1, 1, 1, 1]);
+
+    let id = ValueId::new(1);
+    let val = NilOrVal::Val(id);
+    let height = Height::new(1);
+    let round = Round::new(0);
+
+    for addr in [addr1, addr2, addr3] {
+        keeper.apply_vote_from_certificate(new_signed_prevote(height, round, val, addr), round);
+    }
+
+    assert!(keeper.polka_certificate(round, &id).is_some());
+    assert!(keeper.is_threshold_met(&round, VoteType::Prevote, Threshold::Value(id)));
+}
+
+#[test]
 fn per_round_holds_a_prevote_and_a_precommit_per_validator_without_reallocating() {
     let (addrs, mut keeper) = setup([1, 1, 1]);
 
@@ -566,6 +786,32 @@ fn per_round_holds_a_prevote_and_a_precommit_per_validator_without_reallocating(
         .received_votes();
     assert_eq!(received_votes.len(), 2 * addrs.len());
     assert_eq!(received_votes.capacity(), reserved);
+}
+
+#[test]
+fn detects_equivocation_on_earlier_round_after_later_round_vote() {
+    let ([addr1, ..], mut keeper) = setup([1, 1, 1]);
+
+    let height = Height::new(1);
+    let earlier = Round::new(0);
+    let later = Round::new(1);
+
+    let first = new_signed_prevote(height, earlier, NilOrVal::Val(ValueId::new(1)), addr1);
+    assert_eq!(keeper.apply_vote(first.clone(), earlier), None);
+
+    keeper.apply_vote(
+        new_signed_prevote(height, later, NilOrVal::Val(ValueId::new(2)), addr1),
+        later,
+    );
+
+    let conflicting = new_signed_prevote(height, earlier, NilOrVal::Nil, addr1);
+    assert_eq!(keeper.apply_vote(conflicting.clone(), later), None);
+
+    assert!(keeper.per_round(earlier).is_some());
+    assert_eq!(
+        keeper.evidence().get(&addr1),
+        Some(&vec![(first, conflicting)])
+    );
 }
 
 #[test]

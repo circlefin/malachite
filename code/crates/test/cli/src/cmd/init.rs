@@ -103,7 +103,7 @@ impl InitCmd {
             persistent_peers_only: self.persistent_peers_only,
         };
 
-        let config = N::make_config(0, 1, settings);
+        let config = N::make_config(0, 1, settings, &[]);
 
         init(
             node,

@@ -23,3 +23,6 @@ thiserror = { workspace = true, default-features = false }
 [dev-dependencies]
 bytes = { workspace = true }
 malachitebft-test = { package = "arc-malachitebft-test", path = "../test" }
+
+[lints]
+workspace = true

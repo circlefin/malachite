@@ -134,7 +134,7 @@ fn prevote_beyond_future_round_lookahead_is_dropped() {
     let counters = Counters::new();
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, Default::default()),
+        input: Input::StartHeight(height, vs, None, Default::default()),
         state: &mut state,
         metrics: &metrics,
         with: effect => counters.handle(effect)
@@ -183,7 +183,7 @@ fn prevote_at_future_round_lookahead_is_accepted() {
     let counters = Counters::new();
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, Default::default()),
+        input: Input::StartHeight(height, vs, None, Default::default()),
         state: &mut state,
         metrics: &metrics,
         with: effect => counters.handle(effect)
@@ -258,7 +258,7 @@ fn future_round_bound_slides_with_consensus_round() {
     let counters = Counters::new();
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, Default::default()),
+        input: Input::StartHeight(height, vs, None, Default::default()),
         state: &mut state,
         metrics: &metrics,
         with: effect => counters.handle(effect)
@@ -346,7 +346,7 @@ fn proposal_beyond_future_round_lookahead_is_dropped() {
     let counters = Counters::new();
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, Default::default()),
+        input: Input::StartHeight(height, vs, None, Default::default()),
         state: &mut state,
         metrics: &metrics,
         with: effect => counters.handle(effect)
@@ -393,7 +393,7 @@ fn proposal_at_future_round_lookahead_is_accepted() {
     let counters = Counters::new();
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, Default::default()),
+        input: Input::StartHeight(height, vs, None, Default::default()),
         state: &mut state,
         metrics: &metrics,
         with: effect => counters.handle(effect)
@@ -444,7 +444,7 @@ fn proposal_future_round_bound_slides_with_consensus_round() {
     let counters = Counters::new();
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, Default::default()),
+        input: Input::StartHeight(height, vs, None, Default::default()),
         state: &mut state,
         metrics: &metrics,
         with: effect => counters.handle(effect)
@@ -533,7 +533,7 @@ fn proposed_value_beyond_lookahead_is_kept_for_consensus_and_sync() {
     let counters = Counters::new();
 
     run(process!(
-        input: Input::StartHeight(height, vs, false, None, Default::default()),
+        input: Input::StartHeight(height, vs, None, Default::default()),
         state: &mut state,
         metrics: &metrics,
         with: effect => counters.handle(effect)
@@ -594,7 +594,7 @@ fn vote_beyond_future_round_lookahead_is_accepted_while_replaying_wal() {
     let counters = Counters::new();
 
     run(process!(
-        input: Input::StartHeight(height, vs, true, None, Default::default()),
+        input: Input::StartHeight(height, vs, None, Default::default()),
         state: &mut state,
         metrics: &metrics,
         with: effect => counters.handle(effect)
@@ -664,7 +664,7 @@ fn proposal_beyond_future_round_lookahead_is_accepted_while_replaying_wal() {
     let counters = Counters::new();
 
     run(process!(
-        input: Input::StartHeight(height, vs, true, None, Default::default()),
+        input: Input::StartHeight(height, vs, None, Default::default()),
         state: &mut state,
         metrics: &metrics,
         with: effect => counters.handle(effect)

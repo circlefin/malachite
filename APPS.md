@@ -61,7 +61,6 @@ The `Middleware` trait (`crates/test/src/middleware.rs`) provides hooks at key c
 - `get_timeouts()` — override timeouts
 - `on_propose_value()` — intercept/modify proposals
 - `get_validity()` — control validity decisions
-- `on_commit()` — hook into commits
 
 Built-in variants: `DefaultMiddleware`, `RotateValidators`, `EpochValidators`, `RotateEpochValidators`.
 

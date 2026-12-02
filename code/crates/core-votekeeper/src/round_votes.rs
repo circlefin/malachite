@@ -44,6 +44,21 @@ impl<Ctx: Context> RoundVotes<Ctx> {
         }
     }
 
+    /// Move a validator's tallied weight of the given type from `old_value` to
+    /// `new_value`, used when a vote supersedes a conflicting earlier one.
+    pub fn replace_vote(
+        &mut self,
+        vote_type: VoteType,
+        old_value: &NilOrVal<ValueId<Ctx>>,
+        new_value: &NilOrVal<ValueId<Ctx>>,
+        weight: Weight,
+    ) {
+        match vote_type {
+            VoteType::Prevote => self.prevotes.replace(old_value, new_value, weight),
+            VoteType::Precommit => self.precommits.replace(old_value, new_value, weight),
+        }
+    }
+
     /// Get the weight of the vote of the given type for the given value.
     ///
     /// If there is no vote for that value, return 0.
@@ -92,3 +107,7 @@ impl<Ctx: Context> Default for RoundVotes<Ctx> {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "round_votes_tests.rs"]
+mod tests;

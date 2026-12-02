@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use byteorder::{ReadBytesExt, WriteBytesExt, BE};
 
 use malachitebft_codec::Codec;
-use malachitebft_core_consensus::{Input, ProposedValue, SignedConsensusMsg};
+use malachitebft_core_consensus::{Input, ProposedValue, RecordKind, SignedConsensusMsg};
 use malachitebft_core_types::{Context, PolkaCertificate, Round, Timeout, ValueOrigin};
 
 /// Codec bounds required to encode and decode WAL entries.
@@ -36,6 +36,7 @@ const TAG_CONSENSUS: u8 = 0x01;
 const TAG_TIMEOUT: u8 = 0x02;
 const TAG_PROPOSED_VALUE: u8 = 0x04;
 const TAG_POLKA_CERTIFICATE: u8 = 0x08;
+const TAG_ABSTENTION: u8 = 0x10;
 
 /// Encode an [`Input`] for the Write-Ahead Log.
 ///
@@ -59,6 +60,7 @@ where
             buf,
         ),
         Input::TimeoutElapsed(timeout) => encode_timeout(TAG_TIMEOUT, &timeout, buf),
+        Input::Abstained(kind, round) => encode_abstention(TAG_ABSTENTION, kind, round, buf),
         // The `ValueOrigin` tag is intentionally not persisted: replay always re-emerges from
         // local storage, so `Consensus` is the truthful origin on decode and no driver code
         // branches on the tag during replay.
@@ -81,7 +83,7 @@ where
 /// Decode a [`Input`] previously encoded by [`encode_entry`].
 ///
 /// Only the persistable subset of [`Input`] is producible: decoding always yields one of
-/// `Vote`, `Proposal`, `TimeoutElapsed`, `ProposedValue`, or `PolkaCertificate`.
+/// `Vote`, `Proposal`, `TimeoutElapsed`, `Abstained`, `ProposedValue`, or `PolkaCertificate`.
 pub fn decode_entry<Ctx, C, R>(codec: &C, mut buf: R) -> io::Result<Input<Ctx>>
 where
     Ctx: Context,
@@ -99,6 +101,7 @@ where
             })
         }
         TAG_TIMEOUT => decode_timeout(buf).map(Input::TimeoutElapsed),
+        TAG_ABSTENTION => decode_abstention(buf).map(|(kind, round)| Input::Abstained(kind, round)),
         TAG_PROPOSED_VALUE => {
             let value: ProposedValue<Ctx> = decode_codec_payload(codec, buf)?;
             Ok(Input::ProposedValue(value, ValueOrigin::Consensus))
@@ -176,6 +179,47 @@ fn encode_timeout(tag: u8, timeout: &Timeout, mut buf: impl Write) -> io::Result
     buf.write_i64::<BE>(timeout.round.as_i64())?;
 
     Ok(())
+}
+
+/// Encode an abstention as `(kind, round)`.
+///
+/// No height: the write-ahead log is scoped to one height, exactly as for a timeout.
+fn encode_abstention(
+    tag: u8,
+    kind: RecordKind,
+    round: Round,
+    mut buf: impl Write,
+) -> io::Result<()> {
+    let kind = match kind {
+        RecordKind::Prevote => 1,
+        RecordKind::Precommit => 2,
+        RecordKind::Proposal => 3,
+    };
+
+    buf.write_u8(tag)?;
+    buf.write_u8(kind)?;
+    buf.write_i64::<BE>(round.as_i64())?;
+
+    Ok(())
+}
+
+fn decode_abstention(mut buf: impl Read) -> io::Result<(RecordKind, Round)> {
+    let kind = match buf.read_u8()? {
+        1 => RecordKind::Prevote,
+        2 => RecordKind::Precommit,
+        3 => RecordKind::Proposal,
+
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid abstention kind",
+            ))
+        }
+    };
+
+    let round = Round::from(buf.read_i64::<BE>()?);
+
+    Ok((kind, round))
 }
 
 fn decode_timeout(mut buf: impl Read) -> io::Result<Timeout> {

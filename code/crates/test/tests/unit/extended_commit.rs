@@ -43,7 +43,9 @@ fn signed_precommit_with_extension(
         address,
     );
 
-    let mut signed = block_on(signer.sign_vote(vote)).unwrap();
+    let mut signed = block_on(signer.sign_vote(vote))
+        .unwrap()
+        .expect("test signer never refuses");
 
     if let Some(ext) = extension {
         let scope = VoteExtensionScope::new(

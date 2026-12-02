@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 
 use arc_malachitebft_sync::handle::Input;
 use arc_malachitebft_sync::{
-    Effect, Error, HeightStartType, Metrics, OutboundRequestId, PeerId, PendingRequestEntry, State,
-    Status, ValueResponse,
+    Effect, Error, Metrics, OutboundRequestId, PeerId, PendingRequestEntry, State, Status,
+    ValueResponse,
 };
 use arc_malachitebft_test::{Height, TestContext};
 
@@ -54,73 +54,6 @@ fn asserts_cancel_for(effects: &[Effect<TestContext>], request_id: &str) {
             Effect::CancelValueRequest(id, _) if id == &OutboundRequestId::new(request_id)
         )),
         "expected CancelValueRequest for {request_id}: {effects:?}"
-    );
-}
-
-#[test]
-fn restart_clears_inflight_request_emits_cancel() {
-    let mut state = make_test_state();
-    state.started = true;
-    let metrics = Metrics::new(std::time::Duration::from_secs(10));
-
-    state.tip_height = Height::new(9);
-    state.sync_height = Height::new(15);
-
-    state.pending_requests.insert(
-        OutboundRequestId::new("req1"),
-        PendingRequestEntry {
-            range: Height::new(10)..=Height::new(14),
-            peer: PeerId::random(),
-            excluded_peers: BTreeSet::new(),
-            inflight: true,
-        },
-    );
-
-    let effects = drive_input(
-        &mut state,
-        &metrics,
-        Input::StartedHeight(Height::new(10), HeightStartType::Restart),
-    )
-    .unwrap();
-
-    assert!(state.pending_requests.is_empty());
-    asserts_cancel_for(&effects, "req1");
-}
-
-#[test]
-fn restart_clears_reservation_emits_no_cancel() {
-    let mut state = make_test_state();
-    state.started = true;
-    let metrics = Metrics::new(std::time::Duration::from_secs(10));
-
-    state.tip_height = Height::new(9);
-    state.sync_height = Height::new(15);
-
-    // A reservation already had its engine timer cancelled when the response
-    // arrived; clearing it must not emit CancelValueRequest.
-    state.pending_requests.insert(
-        OutboundRequestId::new("req1"),
-        PendingRequestEntry {
-            range: Height::new(10)..=Height::new(14),
-            peer: PeerId::random(),
-            excluded_peers: BTreeSet::new(),
-            inflight: false,
-        },
-    );
-
-    let effects = drive_input(
-        &mut state,
-        &metrics,
-        Input::StartedHeight(Height::new(10), HeightStartType::Restart),
-    )
-    .unwrap();
-
-    assert!(state.pending_requests.is_empty());
-    assert!(
-        !effects
-            .iter()
-            .any(|e| matches!(e, Effect::CancelValueRequest(..))),
-        "Restart must not cancel reservations that already released their timer: {effects:?}"
     );
 }
 
@@ -184,7 +117,7 @@ fn decided_prunes_reservation_emits_no_cancel() {
 }
 
 #[test]
-fn started_height_non_restart_prunes_inflight_request_emits_cancel() {
+fn started_height_prunes_inflight_request_emits_cancel() {
     let mut state = make_test_state();
     state.started = true;
     let metrics = Metrics::new(std::time::Duration::from_secs(10));
@@ -203,20 +136,15 @@ fn started_height_non_restart_prunes_inflight_request_emits_cancel() {
         },
     );
 
-    // Non-restart sets tip = height - 1 = 15, then prunes (not clears).
-    let effects = drive_input(
-        &mut state,
-        &metrics,
-        Input::StartedHeight(Height::new(16), HeightStartType::Start),
-    )
-    .unwrap();
+    // Starting height 16 sets tip = height - 1 = 15, then prunes.
+    let effects = drive_input(&mut state, &metrics, Input::StartedHeight(Height::new(16))).unwrap();
 
     assert_eq!(state.tip_height, Height::new(15));
     assert!(
         !state
             .pending_requests
             .contains_key(&OutboundRequestId::new("req1")),
-        "Fully validated in-flight request must be pruned on non-restart start"
+        "Fully validated in-flight request must be pruned on height start"
     );
     asserts_cancel_for(&effects, "req1");
 }
@@ -406,42 +334,6 @@ fn invalid_response_without_retry_peer_releases_latency_entry() {
             .any(|e| matches!(e, Effect::SendValueRequest(..))),
         "the give-up branch must not issue a replacement request: {effects:?}"
     );
-
-    take_latency_entry_expect_absent(&metrics, "req1");
-}
-
-/// The restart path clears every pending request through
-/// `clear_pending_requests`, whose ids flow into `cancel_value_requests`.
-#[test]
-fn restart_clear_releases_latency_entry() {
-    let mut state = make_test_state();
-    state.started = true;
-    let metrics = Metrics::new(std::time::Duration::from_secs(10));
-
-    state.tip_height = Height::new(9);
-    state.sync_height = Height::new(15);
-
-    state.pending_requests.insert(
-        OutboundRequestId::new("req1"),
-        PendingRequestEntry {
-            range: Height::new(10)..=Height::new(14),
-            peer: PeerId::random(),
-            excluded_peers: BTreeSet::new(),
-            inflight: true,
-        },
-    );
-
-    metrics.value_request_sent(&OutboundRequestId::new("req1"));
-
-    let effects = drive_input(
-        &mut state,
-        &metrics,
-        Input::StartedHeight(Height::new(10), HeightStartType::Restart),
-    )
-    .unwrap();
-
-    assert!(state.pending_requests.is_empty());
-    asserts_cancel_for(&effects, "req1");
 
     take_latency_entry_expect_absent(&metrics, "req1");
 }

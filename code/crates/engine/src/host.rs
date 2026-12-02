@@ -19,16 +19,6 @@ pub use malachitebft_core_types::HeightParams;
 /// A reference to the host actor.
 pub type HostRef<Ctx> = ActorRef<HostMsg<Ctx>>;
 
-/// What to do next after a decision.
-#[derive_where(Debug)]
-pub enum Next<Ctx: Context> {
-    /// Start at the given height with the provided parameters.
-    Start(Ctx::Height, HeightParams<Ctx>),
-
-    /// Restart at the given height with the provided parameters.
-    Restart(Ctx::Height, HeightParams<Ctx>),
-}
-
 /// Outcome of the application processing a value synced from the network,
 /// returned in reply to [`HostMsg::ProcessSyncedValue`]. The sync layer routes
 /// each variant distinctly:
@@ -66,13 +56,20 @@ pub enum HostMsg<Ctx: Context> {
     /// Notifies the application that consensus is ready.
     ///
     /// The application MUST reply with a message to instruct
-    /// consensus to start at a given height.
+    /// consensus to start at a given height: the height after the last one it
+    /// committed.
     ConsensusReady {
         /// Use this reply port to instruct consensus to start the first height.
         reply_to: RpcReplyPort<(Ctx::Height, HeightParams<Ctx>)>,
     },
 
     /// Consensus has started a new round.
+    ///
+    /// Right before sending this, consensus publishes what it would keep at the per-round cap
+    /// through the [`ValueAdmissionPublisher`](crate::util::value_admission::ValueAdmissionPublisher)
+    /// given to [`Consensus::spawn`](crate::consensus::Consensus::spawn), and it handles no other
+    /// message until the host replies. While the host handles this message, the published
+    /// snapshot is therefore the one taken when the round started.
     StartedRound {
         /// The height at which the round started.
         height: Ctx::Height,
@@ -230,10 +227,11 @@ pub enum HostMsg<Ctx: Context> {
     /// During this delay, additional precommits may have been collected. The certificate may contain more
     /// signatures than the one sent in the initial Decided message.
     ///
-    /// In response to this message, the application MUST send a [`Next`]
-    /// message back to consensus, instructing it to either start the next height if
-    /// the application was able to commit the decided value, or to restart the current height
-    /// otherwise.
+    /// In response to this message, the application MUST reply with the
+    /// parameters of the next height once it has durably committed the decided
+    /// value. Consensus then starts the height after the finalized one.
+    /// If the application cannot commit the value, it should halt instead of
+    /// replying.
     ///
     /// If the application does not reply, consensus will stall.
     Finalized {
@@ -246,8 +244,8 @@ pub enum HostMsg<Ctx: Context> {
         /// Misbehavior evidence collected since last height was decided.
         evidence: MisbehaviorEvidence<Ctx>,
 
-        /// Use this reply port to instruct consensus to start the next height.
-        reply_to: RpcReplyPort<Next<Ctx>>,
+        /// Use this reply port to send the parameters of the next height.
+        reply_to: RpcReplyPort<HeightParams<Ctx>>,
     },
 
     /// Requests a range of previously decided values from the application's storage.
@@ -273,6 +271,11 @@ pub enum HostMsg<Ctx: Context> {
     /// peer-attributable fault (e.g. undecodable bytes), or
     /// [`LocalTransientError`](SyncedValueOutcome::LocalTransientError) for a
     /// local/transient failure on our side.
+    ///
+    /// An application that derives an id from `value_bytes` differing from
+    /// `certificate_value_id` was served bytes the certificate does not cover,
+    /// which is a peer-attributable fault. Only the application can decode the
+    /// bytes, so only it can make that comparison before answering.
     ProcessSyncedValue {
         /// Height of the synced value
         height: Ctx::Height,
@@ -282,6 +285,8 @@ pub enum HostMsg<Ctx: Context> {
         proposer: Ctx::Address,
         /// Raw encoded value data
         value_bytes: Bytes,
+        /// Id of the value covered by the commit certificate
+        certificate_value_id: ValueId<Ctx>,
         /// Channel for sending back how the synced value was processed.
         reply_to: RpcReplyPort<SyncedValueOutcome<Ctx>>,
     },

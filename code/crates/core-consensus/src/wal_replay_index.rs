@@ -6,7 +6,7 @@
 //! a non-determinism bug in the consensus code, so we stop to avoid double-signing.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use derive_where::derive_where;
 use tracing::error;
@@ -80,6 +80,7 @@ where
 {
     votes: BTreeMap<(VoteType, Ctx::Height, Round), SignedVote<Ctx>>,
     proposals: BTreeMap<(Ctx::Height, Round), SignedProposal<Ctx>>,
+    abstentions: BTreeSet<(RecordKind, Round)>,
 }
 
 impl<Ctx> ReplayIndex<Ctx>
@@ -102,6 +103,11 @@ where
                     index.insert_proposal(proposal)
                 }
 
+                // No address filter: we only ever record our own abstentions.
+                Input::Abstained(kind, round) => {
+                    index.abstentions.insert((*kind, *round));
+                }
+
                 _ => (),
             }
         }
@@ -113,6 +119,24 @@ where
     pub fn recorded_vote(&self, vote: &Ctx::Vote) -> Option<&SignedVote<Ctx>> {
         self.votes
             .get(&(vote.vote_type(), vote.height(), vote.round()))
+    }
+
+    /// Whether the signer declined a vote of this type at this round.
+    ///
+    /// Distinguishes "we decided not to vote" from "nothing was recorded", which a missing
+    /// [`Self::recorded_vote`] alone cannot: the latter also covers a crash before the signature
+    /// reached the log.
+    pub fn abstained_vote(&self, vote: &Ctx::Vote) -> bool {
+        self.abstentions
+            .contains(&(RecordKind::of_vote(vote.vote_type()), vote.round()))
+    }
+
+    /// Whether the signer declined a proposal at this round.
+    ///
+    /// The counterpart of [`Self::abstained_vote`], keyed under [`RecordKind::Proposal`].
+    pub fn abstained_proposal(&self, proposal: &Ctx::Proposal) -> bool {
+        self.abstentions
+            .contains(&(RecordKind::Proposal, proposal.round()))
     }
 
     /// The proposal recorded for the same height and round as `proposal`, if any.

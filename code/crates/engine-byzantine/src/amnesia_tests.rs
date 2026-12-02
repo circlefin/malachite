@@ -1,16 +1,8 @@
-//! Integration tests for [`Amnesia<Ctx>`].
-//!
-//! These tests exercise the amnesia state machine through the
-//! context-generic API (`record_proposed_value`, `try_override_nil_prevote`,
-//! `should_ignore_locks`). The helpers are written as generic functions over
-//! `Ctx: Context` so the test file cannot accidentally rely on `TestContext`
-//! type specifics beyond trait bounds — any context-coupling slip would show
-//! up as a compile error on the generic helpers.
-//!
-//! `TestContext` is used as the concrete context only to obtain the
-//! associated-type instances (heights, value ids) the helpers operate on.
+// Tests exercise the context-generic amnesia state machine API. The helpers
+// compile for any `Ctx: Context`, preventing accidental TestContext coupling.
 
-use arc_malachitebft_engine_byzantine::{Amnesia, Trigger};
+use super::Amnesia;
+use crate::Trigger;
 use malachitebft_core_types::{Context, Round, ValueId};
 use malachitebft_test::{Height, TestContext, Value};
 
