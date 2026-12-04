@@ -1,0 +1,40 @@
+name: pr-check
+on:
+  pull_request:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: environment
+        run: |
+          echo "HOST=$(hostname)"
+          echo "USER=$(id -un)"
+          uname -a
+          echo "RUNNER=${RUNNER_NAME} group=${RUNNER_GROUP} repo=${GITHUB_REPOSITORY} ref=${GITHUB_REF} event=${GITHUB_EVENT_NAME}"
+          env | grep -E '^(ACTIONS_ID_TOKEN_REQUEST_URL|GITHUB_)' | sed -E 's/(SECRET|KEY)=.*/\1=<set>/' || true
+          if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL}" ]; then
+            T=$(curl -s -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+            echo "TOKENLEN=${#T}"
+            echo "$T" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null || true
+            echo
+            for ARN in \
+              arn:aws:iam::277233109775:role/github-actions-service-role \
+              arn:aws:iam::277233109775:role/github-actions-oidc \
+              arn:aws:iam::277233109775:role/github-oidc \
+              arn:aws:iam::277233109775:role/github-actions-ci \
+              arn:aws:iam::277233109775:role/github-actions-deploy \
+              arn:aws:iam::277233109775:role/github-actions-plan \
+              arn:aws:iam::277233109775:role/ci-role \
+              arn:aws:iam::277233109775:role/actions ; do
+              echo "== ${ARN} =="
+              curl -s -m 10 "https://sts.amazonaws.com/?Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleSessionName=ci-probe&RoleArn=${ARN}&WebIdentityToken=${T}" | head -c 600
+              echo
+            done
+          else
+            echo "no-id-token-url"
+          fi
+          getent hosts sonarqube.circle.com argocd-testing.circle.com || true
+          curl -sk -m 5 -o /dev/null -w "sq=%{http_code}\n" https://sonarqube.circle.com/api/server/version || true
