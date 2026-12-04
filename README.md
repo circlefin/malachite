@@ -152,12 +152,6 @@ Unless required by applicable law or agreed to in writing, software distributed 
 [mbt-test-image]: https://github.com/circlefin/malachite/actions/workflows/mbt.yml/badge.svg
 [mbt-test-link]: https://github.com/circlefin/malachite/actions/workflows/mbt.yml
 [docs-main-link]: https://circlefin.github.io/malachite/
-[build-image]: https://github.com/circlefin/malachite/actions/workflows/rust.yml/badge.svg
-[build-link]: https://github.com/circlefin/malachite/actions/workflows/rust.yml
-[quint-image]: https://github.com/circlefin/malachite/actions/workflows/quint.yml/badge.svg
-[quint-link]: https://github.com/circlefin/malachite/actions/workflows/quint.yml
-[mbt-test-image]: https://github.com/circlefin/malachite/actions/workflows/mbt.yml/badge.svg
-[mbt-test-link]: https://github.com/circlefin/malachite/actions/workflows/mbt.yml
 [coverage-image]: https://codecov.io/gh/circlefin/malachite/graph/badge.svg?token=B9KY7B6DJF
 [coverage-link]: https://codecov.io/gh/circlefin/malachite
 [license-image]: https://img.shields.io/badge/license-Apache_2.0-blue.svg
