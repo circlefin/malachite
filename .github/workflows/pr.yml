@@ -1,7 +1,7 @@
 name: PR
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - reopened
@@ -24,9 +24,9 @@ jobs:
     runs-on: github-hosted-small
     permissions:
       contents: read
-      pull-requests: write
+      pull-requests: read
     steps:
-      - name: Check signatures and cleanup comments
+      - name: Check signatures
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -41,37 +41,15 @@ jobs:
               .filter(c => !c.commit.verification.verified)
               .map(c => `- \`${c.sha.substring(0, 7)}\` by **${c.commit.author.name}**`);
 
-            // 2. Find and delete previous bot comments to avoid spam
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            });
-
-            const botCommentIdentifier = "### ⚠️ Unsigned Commits Detected";
-            const previousComments = comments.filter(c => c.body.includes(botCommentIdentifier));
-
-            for (const comment of previousComments) {
-              await github.rest.issues.deleteComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: comment.id,
-              });
-            }
-
-            // 3. Post new comment if unsigned commits exist
+            // 2. Report unsigned commits in the job summary. Fork PRs get a
+            //    read-only token, so the job cannot comment on the PR.
             if (unsigned.length > 0) {
-              const body = `${botCommentIdentifier}\n\n` +
-                           `The following commits are missing a verified signature:\n\n` +
-                           unsigned.join('\n') +
-                           `\n\n**How to fix:** [Sign your commits](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits).`;
+              await core.summary
+                .addHeading('Unsigned commits detected', 3)
+                .addRaw('The following commits are missing a verified signature:\n\n')
+                .addRaw(unsigned.join('\n'))
+                .addRaw('\n\n**How to fix:** [Sign your commits](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits).\n')
+                .write();
 
-              await github.rest.issues.createComment({
-                issue_number: context.issue.number,
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                body: body
-              });
-
-              core.setFailed("Unsigned commits detected.");
+              core.setFailed(`Unsigned commits detected:\n${unsigned.join('\n')}`);
             }
